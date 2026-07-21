@@ -55,7 +55,23 @@ struct HelperState {
     var mode: String = "unknown"
     var service: String = ""
     var servers: [String] = []
+    var relayMode: String = "off"
+    var relayRunning: Bool = false
+    var relayRoutes: [String] = []
 }
+
+/// 跳板模式。off 直連,smart 只導被擋的目的地,all 全部走跳板。
+struct RelayChoice: Identifiable, Hashable {
+    let id: String
+    let label: String
+    let detail: String
+}
+
+let relayChoices: [RelayChoice] = [
+    RelayChoice(id: "off", label: "關閉", detail: "全部直連"),
+    RelayChoice(id: "smart", label: "智慧", detail: "只有被擋的目的地走跳板"),
+    RelayChoice(id: "all", label: "全部", detail: "所有 TCP 走跳板"),
+]
 
 enum Helper {
     static let path = "/var/run/tw.haco.dnsswitcher.sock"
@@ -98,7 +114,10 @@ enum Helper {
         return HelperState(
             mode: json["mode"] as? String ?? "unknown",
             service: json["service"] as? String ?? "",
-            servers: json["servers"] as? [String] ?? []
+            servers: json["servers"] as? [String] ?? [],
+            relayMode: json["relayMode"] as? String ?? "off",
+            relayRunning: json["relayRunning"] as? Bool ?? false,
+            relayRoutes: json["relayRoutes"] as? [String] ?? []
         )
     }
 }
@@ -143,6 +162,31 @@ final class Switcher: ObservableObject {
         }
     }
 
+    func selectRelay(_ choice: RelayChoice) {
+        busy = true
+        defer { busy = false }
+        do {
+            state = try Helper.send("relay \(choice.id)")
+            problem = nil
+        } catch {
+            problem = error.localizedDescription
+            refresh()
+        }
+    }
+
+    /// 把一個碰壁的網域交給探測器:直連失敗、經跳板成功就自動加進路由表。
+    func addBlockedHost(_ host: String) {
+        busy = true
+        defer { busy = false }
+        do {
+            state = try Helper.send("relay-add \(host)")
+            problem = state.relayRoutes.isEmpty ? nil : nil
+            refresh()
+        } catch {
+            problem = error.localizedDescription
+        }
+    }
+
     /// 選單列圖示 — 用目前模式決定,一眼看得出在哪個世界。
     var icon: NSImage { modeIcon(state.mode) }
 }
@@ -176,11 +220,52 @@ struct MenuContent: View {
             Text(verbatim: "目前:\(switcher.state.servers.joined(separator: ", ")) · \(switcher.state.service)")
         }
 
+        Divider()
+
+        Menu("跳板 — \(relayChoices.first { $0.id == switcher.state.relayMode }?.label ?? "關閉")") {
+            ForEach(relayChoices) { choice in
+                Button {
+                    switcher.selectRelay(choice)
+                } label: {
+                    Text(verbatim: "\(switcher.state.relayMode == choice.id ? "✓ " : "   ")\(choice.label) — \(choice.detail)")
+                }
+                .disabled(switcher.busy)
+            }
+            Divider()
+            Button("加入被擋的網域…") { promptForBlockedHost(switcher) }
+                .disabled(switcher.busy)
+            if !switcher.state.relayRoutes.isEmpty {
+                Divider()
+                Text(verbatim: "路由 \(switcher.state.relayRoutes.count) 條")
+            }
+        }
+
         Button("重新檢查") { switcher.refresh() }
         Divider()
         Button("結束") { NSApplication.shared.terminate(nil) }
             .keyboardShortcut("q")
     }
+}
+
+/// 選單本身放不下文字輸入,用一個小視窗接。
+@MainActor
+func promptForBlockedHost(_ switcher: Switcher) {
+    NSApp.activate(ignoringOtherApps: true)
+    let alert = NSAlert()
+    alert.messageText = "加入被擋的網域"
+    alert.informativeText = "會先測試直連。確認連不上、但經跳板可以之後,自動加進跳板路由。"
+    alert.addButton(withTitle: "測試並加入")
+    alert.addButton(withTitle: "取消")
+
+    let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+    field.placeholderString = "example.com"
+    alert.accessoryView = field
+    alert.window.initialFirstResponder = field
+
+    guard alert.runModal() == .alertFirstButtonReturn else { return }
+    let host = field.stringValue.trimmingCharacters(in: .whitespaces)
+    guard !host.isEmpty else { return }
+    switcher.addBlockedHost(host)
 }
 
 @main

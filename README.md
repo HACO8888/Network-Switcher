@@ -39,6 +39,35 @@ TCP 連得上、DNS 也解得到,但 TLS Client Hello 一帶上已知 DoH 供應
 | 🛰️ 牆外的世界 | 127.0.0.2 → `dns.example.com/world-query` | 中繼到 Cloudflare,不經本機過濾 |
 | 🔄 原始狀態 | DHCP | 還原 |
 
+## 跳板
+
+校網的封鎖不只針對 DNS —— Tailscale 的控制平面也被擋。但 **22 埠沒擋**,所以用 `sshuttle` 透過自己的伺服器透明重導,兩層封鎖都繞得過。
+
+| 模式 | 行為 |
+|---|---|
+| 關閉 | 全部直連 |
+| **智慧**(預設) | 只有路由表上的目的地走跳板,其餘直連 |
+| 全部 | 所有 TCP 走跳板 |
+
+路由表三個來源:種子清單、你手動加的、探測器自動學到的。選單「加入被擋的網域…」會先測直連,確認被擋才把該網域的位址加進路由。
+
+### Tailscale
+
+只導 `192.200.0.0/24`(控制平面)就夠 —— **校網沒擋 Tailscale 的資料平面**,`netcheck` 回報 `UDP: true`、DERP 延遲量得到。所以登入走跳板,實際流量走原生直連,效能不打折。
+
+```
+$ tailscale status
+100.64.0.11    my-macbook
+100.64.0.12     apps-site2
+...
+```
+
+### 兩個踩過的雷
+
+**`pkill -f sshuttle` 會誤殺無關行程** —— 任何命令列剛好含這個字的行程都會中招(終端機裡提到它的指令直接被砍)。改成只收 pidfile 上的 pid。
+
+**pf anchor 名字是 `sshuttle-<重導埠>`,不是 `sshuttle`** —— 硬砍後 anchor 會殘留,繼續把流量重導到一個沒人接的埠,症狀是「關掉了但行為還在」。`stop()` 現在會列舉所有 `sshuttle-*` anchor、反查佔用該埠的行程收乾淨,再清 anchor。
+
 ## 安裝
 
 ```sh
@@ -46,7 +75,7 @@ TCP 連得上、DNS 也解得到,但 TLS Client Hello 一帶上已知 DoH 供應
 sudo ./install.sh
 ```
 
-不需要任何第三方套件 — 轉發器是這個專案自己的 Swift 程式。
+DNS 部分不需要任何第三方套件(轉發器是這個專案自己的 Swift 程式)。**跳板功能需要 `brew install sshuttle`。**
 
 移除:`sudo ./uninstall.sh`
 

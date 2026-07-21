@@ -98,6 +98,23 @@ daemon tw.haco.dnsswitcher.doh-world \
 
 daemon tw.haco.dnsswitcher.helper /usr/local/libexec/dnsswitcher-helper
 
+echo "→ 設定跳板"
+STATE="/Library/Application Support/DNS Switcher"
+mkdir -p "$STATE"
+KEY="$(eval echo ~"$REAL_USER")/.ssh/id_ed25519"
+cat > "$STATE/relay.conf" <<EOF
+# sshuttle 連過去的跳板主機。helper 以 root 執行,所以這把金鑰要 root 讀得到。
+host=root@203.0.113.10
+key=$KEY
+EOF
+chmod 600 "$STATE/relay.conf"
+if [ -r "$KEY" ]; then echo "  ✓ 金鑰 $KEY"; else echo "  ⚠ 找不到 $KEY,跳板會連不上"; fi
+if command -v sshuttle >/dev/null; then
+	echo "  ✓ sshuttle $(sshuttle --version 2>/dev/null)"
+else
+	echo "  ⚠ 沒有 sshuttle,跳板功能不可用。裝法:brew install sshuttle"
+fi
+
 echo "→ 安裝 App"
 rm -rf "/Applications/DNS Switcher.app"
 cp -R "build/DNS Switcher.app" /Applications/
@@ -137,5 +154,8 @@ printf "    挖地道     127.0.0.1  "
 dig +short +time=3 +tries=1 @127.0.0.1 example.com 2>/dev/null | head -1 || true
 printf "    牆外的世界 127.0.0.2  "
 dig +short +time=4 +tries=1 @127.0.0.2 example.com 2>/dev/null | head -1 || true
+echo
+echo "  跳板"
+printf "    模式: "; cat "$STATE/relay-mode.txt" 2>/dev/null || echo "off(尚未設定)"
 echo
 echo "完成。到 /Applications 開啟「DNS Switcher」,圖示會出現在選單列右側。"

@@ -23,22 +23,6 @@ let modes: [Mode] = [
 
 let socketPath = "/var/run/tw.haco.dnsswitcher.sock"
 
-// MARK: - 執行外部指令
-
-@discardableResult
-func run(_ path: String, _ args: [String]) -> (status: Int32, out: String) {
-    let task = Process()
-    task.executableURL = URL(fileURLWithPath: path)
-    task.arguments = args
-    let pipe = Pipe()
-    task.standardOutput = pipe
-    task.standardError = pipe
-    do { try task.run() } catch { return (-1, "\(error)") }
-    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-    task.waitUntilExit()
-    return (task.terminationStatus, String(data: data, encoding: .utf8) ?? "")
-}
-
 // MARK: - 找出目前上網用的網路服務
 
 /// 回傳擁有預設路由的介面對應的網路服務名稱(例如 "Wi-Fi")。
@@ -132,8 +116,13 @@ func status() -> [String: Any] {
     guard let service = activeService() else {
         return ["ok": false, "error": "找不到目前使用中的網路服務"]
     }
-    return ["ok": true, "mode": currentMode(service: service), "service": service,
-            "servers": currentServers(service: service)]
+    var out: [String: Any] = [
+        "ok": true, "mode": currentMode(service: service), "service": service,
+        "servers": currentServers(service: service),
+    ]
+    // 跳板狀態一併帶回,選單只要一次往返就能畫出完整畫面。
+    out.merge(Relay.status()) { existing, _ in existing }
+    return out
 }
 
 // MARK: - Socket 伺服器
@@ -184,6 +173,20 @@ func serve() {
             reply(client, status())
         case "set" where parts.count == 2:
             reply(client, apply(modeID: parts[1]))
+        case "relay" where parts.count == 2:
+            if let target = RelayMode(rawValue: parts[1]) {
+                var out = Relay.set(target)
+                if out["ok"] as? Bool == true { out.merge(status()) { a, _ in a } }
+                reply(client, out)
+            } else {
+                reply(client, ["ok": false, "error": "不認識的跳板模式"])
+            }
+        case "relay-add" where parts.count == 2:
+            reply(client, Relay.addWatch(parts[1]))
+        case "relay-probe":
+            var out = Relay.status()
+            out["added"] = Relay.probe()
+            reply(client, out)
         default:
             reply(client, ["ok": false, "error": "指令格式錯誤"])
         }
@@ -191,4 +194,5 @@ func serve() {
     }
 }
 
+Relay.restoreSavedMode()
 serve()
