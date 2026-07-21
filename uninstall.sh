@@ -32,7 +32,8 @@ else:
 PYEOF
 
 echo "→ 移除檔案"
-rm -f /usr/local/libexec/dnsswitcher-helper /var/run/tw.haco.dnsswitcher.sock
+rm -f /usr/local/libexec/dnsswitcher-helper /usr/local/libexec/dnsswitcher-forwarder \
+      /var/run/tw.haco.dnsswitcher.sock
 rm -rf "/Applications/DNS Switcher.app"
 ifconfig lo0 -alias 127.0.0.2 2>/dev/null
 

@@ -12,6 +12,9 @@ mkdir -p "$BUNDLE/Contents/MacOS"
 echo "→ 編譯特權助手"
 swiftc -O Sources/Helper/main.swift -o build/dnsswitcher-helper
 
+echo "→ 編譯轉發器"
+swiftc -O Sources/Forwarder/main.swift -o build/dnsswitcher-forwarder
+
 echo "→ 編譯選單列 App"
 swiftc -O -parse-as-library Sources/App/DNSSwitcherApp.swift -o "$BUNDLE/Contents/MacOS/$APP_NAME"
 
@@ -36,5 +39,6 @@ EOF
 # 沒有 Developer ID 也要簽 — ad-hoc 簽章讓 Gatekeeper 願意執行本機編譯的程式。
 codesign --force --sign - "$BUNDLE" >/dev/null 2>&1 || true
 codesign --force --sign - build/dnsswitcher-helper >/dev/null 2>&1 || true
+codesign --force --sign - build/dnsswitcher-forwarder >/dev/null 2>&1 || true
 
 echo "✓ 完成:$BUNDLE"

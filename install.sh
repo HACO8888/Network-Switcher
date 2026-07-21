@@ -12,8 +12,7 @@ cd "$(dirname "$0")"
 [ "$(id -u)" = 0 ] || { echo "請用 sudo 執行:sudo ./install.sh"; exit 1; }
 
 REAL_USER="${SUDO_USER:-$(stat -f %Su /dev/console)}"
-CFD="$(command -v cloudflared || echo /opt/homebrew/bin/cloudflared)"
-[ -x "$CFD" ] || { echo "找不到 cloudflared。先跑:brew install cloudflared"; exit 1; }
+FWD=/usr/local/libexec/dnsswitcher-forwarder
 [ -d "build/DNS Switcher.app" ] || { echo "還沒編譯。先跑:./build.sh"; exit 1; }
 
 DOH_HACO="https://dns.example.com/dns-query"
@@ -41,8 +40,10 @@ p.write_text(text)
 print("  /etc/hosts 已更新")
 PYEOF
 
-echo "→ 安裝特權助手"
+echo "→ 安裝特權元件"
+mkdir -p /usr/local/libexec
 install -m 755 -o root -g wheel build/dnsswitcher-helper /usr/local/libexec/dnsswitcher-helper
+install -m 755 -o root -g wheel build/dnsswitcher-forwarder "$FWD"
 
 daemon() { # $1=標籤  $2...=程式與參數
 	local label="$1"; shift
@@ -89,10 +90,10 @@ launchctl bootstrap system "$LOOPBACK_PLIST"
 echo "  ✓ tw.haco.dnsswitcher.loopback"
 
 daemon tw.haco.dnsswitcher.doh-haco \
-	"$CFD" proxy-dns --address 127.0.0.1 --port 53 --upstream "$DOH_HACO"
+	"$FWD" --listen 127.0.0.1 --upstream "$DOH_HACO"
 
 daemon tw.haco.dnsswitcher.doh-world \
-	"$CFD" proxy-dns --address 127.0.0.2 --port 53 \
+	"$FWD" --listen 127.0.0.2 \
 	--upstream https://cloudflare-dns.com/dns-query \
 	--upstream https://dns.google/dns-query
 

@@ -25,10 +25,11 @@
 ## 安裝
 
 ```sh
-brew install cloudflared
 ./build.sh
 sudo ./install.sh
 ```
+
+不需要任何第三方套件 — 轉發器是這個專案自己的 Swift 程式。
 
 移除:`sudo ./uninstall.sh`
 
@@ -41,8 +42,8 @@ sudo ./install.sh
 helper daemon(root)
       │ networksetup -setdnsservers
       ▼
-系統 DNS ──▶ 127.0.0.1  cloudflared ──DoH 443──▶ dns.example.com
-         └─▶ 127.0.0.2  cloudflared ──DoH 443──▶ Cloudflare / Google
+系統 DNS ──▶ 127.0.0.1  forwarder ──DoH 443──▶ dns.example.com
+         └─▶ 127.0.0.2  forwarder ──DoH 443──▶ Cloudflare / Google
 ```
 
 兩個轉發器都常駐,切換只是改 `networksetup` 指向哪個位址 —— 不需要重啟或重設定任何服務。
@@ -50,6 +51,14 @@ helper daemon(root)
 ### 為什麼不用 SMAppService
 
 `SMAppService` 註冊特權 daemon 需要有效的 code signing 身分,這台機器沒有。改用一次性 `sudo ./install.sh` 安裝 LaunchDaemon,執行期行為完全相同:root daemon 常駐、切換零密碼、App 本身不需要特權。
+
+### 為什麼自己寫轉發器
+
+原本要用 `cloudflared proxy-dns`,但**該功能在 cloudflared 2026.2.0 已被移除**。
+`dnsproxy` 不在 Homebrew,`dnscrypt-proxy` 的自訂伺服器要先產生 `sdns://` stamp。
+
+DoH 本質是把原始 DNS 封包 POST 出去再收回來 —— 不需要解析封包內容,
+所以 `Sources/Forwarder` 用 Network.framework 寫了一支,約一百行,UDP + TCP 都支援,零外部相依。
 
 ### Bootstrap 死鎖
 
