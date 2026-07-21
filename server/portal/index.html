@@ -1,0 +1,433 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dns.example.com — 加密解析器</title>
+<meta name="description" content="自架 DNS-over-HTTPS 解析器。跨解析器比對查詢,快取清除。">
+<meta name="robots" content="noindex">
+<style>
+:root{
+  --paper:#e3e7ea; --paper-2:#d7dde1; --ink:#0e1216; --ink-soft:#5c6873;
+  --panel:#14181d; --panel-2:#1c222a; --panel-line:#2b333d;
+  --cobalt:#2148ff; --amber:#b47800; --alarm:#c4342b;
+  --on-panel:#dfe5ea; --on-panel-dim:#7d8a97;
+  --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;
+  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans TC",sans-serif;
+  --rail:1px solid #b9c2c8;
+}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{
+  margin:0; background:var(--paper); color:var(--ink);
+  font-family:var(--sans); font-size:16px; line-height:1.55;
+  -webkit-font-smoothing:antialiased;
+}
+.wrap{max-width:1080px;margin:0 auto;padding:0 24px}
+.micro{font-family:var(--mono);font-size:.6875rem;letter-spacing:.18em;text-transform:uppercase}
+
+/* ── 狀態軌 ───────────────────────────────── */
+.rail{border-bottom:var(--rail);background:var(--paper)}
+.rail .wrap{display:flex;align-items:center;gap:20px;height:46px;flex-wrap:wrap}
+.rail b{font-family:var(--mono);font-size:.8125rem;font-weight:600;letter-spacing:-.01em}
+.rail .sep{flex:1}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--cobalt);display:inline-block;margin-right:7px;vertical-align:1px}
+.rail .live{color:var(--ink-soft)}
+@media(prefers-reduced-motion:no-preference){
+  .dot{animation:beat 2.4s ease-in-out infinite}
+  @keyframes beat{0%,100%{opacity:1}50%{opacity:.25}}
+}
+
+/* ── Hero ─────────────────────────────────── */
+.hero{padding:72px 0 0}
+.eyebrow{color:var(--ink-soft);margin:0 0 18px}
+h1{
+  font-size:clamp(2.7rem,8.4vw,5.4rem); line-height:.92; letter-spacing:-.045em;
+  font-weight:800; margin:0 0 20px;
+}
+h1 em{font-style:normal;color:var(--cobalt)}
+.lede{max-width:47ch;color:var(--ink-soft);margin:0 0 40px;font-size:1.0625rem}
+
+/* ── 查詢列 ───────────────────────────────── */
+form{margin:0}
+.bar{display:flex;gap:10px;flex-wrap:wrap;align-items:stretch}
+.field{flex:1 1 320px;min-width:0;position:relative}
+input[type=text],select{
+  font-family:var(--mono);font-size:1rem;color:var(--ink);
+  background:#fff;border:1.5px solid #aeb8c0;border-radius:2px;
+  padding:14px 16px;width:100%;height:52px;
+}
+select{flex:0 0 108px;width:108px;cursor:pointer;padding-right:8px}
+input[type=text]:focus-visible,select:focus-visible,button:focus-visible,a:focus-visible{
+  outline:2.5px solid var(--cobalt);outline-offset:2px
+}
+button{
+  font-family:var(--sans);font-size:.9375rem;font-weight:650;letter-spacing:.01em;
+  height:52px;padding:0 26px;border:0;border-radius:2px;cursor:pointer;
+  background:var(--ink);color:#fff;
+}
+button:hover{background:var(--cobalt)}
+button[disabled]{opacity:.45;cursor:progress}
+button.ghost{background:transparent;color:var(--ink);border:1.5px solid #aeb8c0}
+button.ghost:hover{background:var(--ink);color:#fff;border-color:var(--ink)}
+.err{color:var(--alarm);font-size:.875rem;margin:12px 0 0;min-height:1.2em}
+
+/* ── 三路面板(signature) ──────────────────── */
+.race{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:34px 0 0}
+@media(max-width:760px){.race{grid-template-columns:1fr}}
+.panel{
+  background:var(--panel);color:var(--on-panel);border-radius:3px;
+  padding:18px 18px 16px;min-height:206px;display:flex;flex-direction:column;
+  border:1px solid var(--panel-line);
+}
+.panel.idle{opacity:.5}
+.panel-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+.panel-head .name{font-family:var(--mono);font-size:.8125rem;font-weight:600;color:#fff}
+.panel-head .note{color:var(--on-panel-dim);font-size:.6875rem;font-family:var(--mono)}
+.lat{display:flex;align-items:baseline;gap:6px;margin:16px 0 8px}
+.lat .n{font-size:2.4rem;font-weight:700;letter-spacing:-.045em;line-height:1;font-variant-numeric:tabular-nums}
+.lat .u{color:var(--on-panel-dim);font-family:var(--mono);font-size:.75rem}
+.meter{height:3px;background:var(--panel-2);border-radius:2px;overflow:hidden}
+.meter i{display:block;height:100%;background:var(--cobalt);width:0}
+@media(prefers-reduced-motion:no-preference){.meter i{transition:width .5s cubic-bezier(.2,.7,.2,1)}}
+.recs{margin:14px 0 0;flex:1;min-height:0}
+.rec{
+  font-family:var(--mono);font-size:.8125rem;color:var(--on-panel);
+  padding:3px 0;border-bottom:1px dashed #232a33;word-break:break-all;
+}
+.rec:last-child{border-bottom:0}
+.panel-foot{display:flex;justify-content:space-between;align-items:center;margin-top:12px;gap:8px}
+.ttl{font-family:var(--mono);font-size:.75rem;color:var(--on-panel-dim);font-variant-numeric:tabular-nums}
+.ttl b{color:var(--amber);font-weight:600}
+.ttl.dead b{color:var(--alarm)}
+.rcode{font-family:var(--mono);font-size:.6875rem;letter-spacing:.1em;color:var(--on-panel-dim)}
+.rcode.bad{color:var(--alarm)}
+.skel{color:var(--on-panel-dim);font-family:var(--mono);font-size:.8125rem}
+
+/* ── 判定列 ───────────────────────────────── */
+.verdict{
+  margin:12px 0 0;padding:14px 18px;border-radius:3px;
+  font-size:.9375rem;display:flex;gap:10px;align-items:baseline;
+  background:var(--paper-2);border:1px solid #c3ccd2;
+}
+.verdict.same{border-color:var(--cobalt);background:#dde3ff}
+.verdict.diff{border-color:var(--amber);background:#f6ecd4}
+.verdict .tag{font-family:var(--mono);font-size:.6875rem;letter-spacing:.16em;text-transform:uppercase;color:var(--ink-soft)}
+
+/* ── 一般區塊 ─────────────────────────────── */
+section{padding:76px 0 0}
+section.last{padding-bottom:76px}
+h2{font-size:clamp(1.6rem,3.6vw,2.3rem);letter-spacing:-.03em;font-weight:750;margin:12px 0 12px}
+section>.wrap>p{max-width:56ch;color:var(--ink-soft);margin:0 0 28px}
+hr{border:0;border-top:var(--rail);margin:0}
+
+/* ── flush 結果 ───────────────────────────── */
+.results{margin:26px 0 0;border-top:var(--rail)}
+.row{display:flex;gap:16px;align-items:baseline;padding:14px 0;border-bottom:var(--rail);flex-wrap:wrap}
+.row .who{font-family:var(--mono);font-size:.875rem;font-weight:600;flex:0 0 140px}
+.row .what{color:var(--ink-soft);font-size:.875rem;flex:1 1 240px;min-width:0;word-break:break-word}
+.state{font-family:var(--mono);font-size:.6875rem;letter-spacing:.14em;text-transform:uppercase;padding:3px 9px;border-radius:2px;white-space:nowrap}
+.state.ok{background:var(--cobalt);color:#fff}
+.state.no{background:var(--alarm);color:#fff}
+.state.manual{background:var(--amber);color:#fff}
+.row a{color:var(--cobalt);font-weight:600}
+
+/* ── 端點 ─────────────────────────────────── */
+.endpoint{
+  display:flex;gap:12px;align-items:center;flex-wrap:wrap;
+  background:var(--panel);color:#fff;border-radius:3px;padding:18px 20px;
+}
+.endpoint code{font-family:var(--mono);font-size:1rem;flex:1 1 auto;min-width:0;word-break:break-all}
+.endpoint button{height:40px;padding:0 18px;background:#fff;color:var(--ink);font-size:.875rem}
+.endpoint button:hover{background:var(--cobalt);color:#fff}
+.how{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:1px;background:#b9c2c8;margin:1px 0 0;border-top:var(--rail)}
+.how div{background:var(--paper);padding:20px 0 24px}
+.how h3{font-family:var(--mono);font-size:.75rem;letter-spacing:.16em;text-transform:uppercase;color:var(--ink-soft);margin:0 0 8px;font-weight:600}
+.how p{margin:0;font-size:.9375rem;color:var(--ink)}
+.how p+p{margin-top:6px;color:var(--ink-soft);font-size:.875rem}
+
+/* ── 頁尾 ─────────────────────────────────── */
+footer{border-top:var(--rail);margin-top:0}
+footer .wrap{padding-top:26px;padding-bottom:40px}
+footer p{color:var(--ink-soft);font-size:.875rem;max-width:62ch;margin:0 0 8px}
+footer .micro{color:var(--ink-soft)}
+</style>
+</head>
+<body>
+
+<div class="rail">
+  <div class="wrap">
+    <b>dns.example.com</b>
+    <span class="live micro"><span class="dot"></span>解析中</span>
+    <span class="sep"></span>
+    <span class="micro" style="color:var(--ink-soft)">DoH · TCP 443</span>
+  </div>
+</div>
+
+<header class="hero">
+  <div class="wrap">
+    <p class="eyebrow micro">自架加密解析器</p>
+    <h1>問三家<br><em>看誰先答</em></h1>
+    <p class="lede">同一個問題同時丟給三個解析器,比對答案、延遲與剩餘存活時間。答案不一致,通常表示某一家的快取還沒跟上。</p>
+
+    <form id="q-form">
+      <div class="bar">
+        <div class="field">
+          <label class="micro" for="q-name" style="position:absolute;left:-9999px">要查的網域</label>
+          <input type="text" id="q-name" value="github.com" spellcheck="false" autocapitalize="off"
+                 autocomplete="off" placeholder="example.com" required>
+        </div>
+        <label class="micro" for="q-type" style="position:absolute;left:-9999px">記錄類型</label>
+        <select id="q-type">
+          <option>A</option><option>AAAA</option><option>CNAME</option><option>MX</option>
+          <option>TXT</option><option>NS</option><option>SOA</option><option>CAA</option>
+        </select>
+        <button type="submit" id="q-go">解析</button>
+      </div>
+      <p class="err" id="q-err" role="status" aria-live="polite"></p>
+    </form>
+
+    <div class="race" id="race"></div>
+    <div id="verdict"></div>
+  </div>
+</header>
+
+<section>
+  <div class="wrap">
+    <p class="micro" style="color:var(--ink-soft)">快取清除</p>
+    <h2>剛改完 DNS,不想等 TTL</h2>
+    <p>清掉這台解析器的快取,同時請 Cloudflare 重新抓取該筆記錄。Google 的清除需要人工通過驗證碼,這裡只幫你把表單填好。</p>
+
+    <form id="f-form">
+      <div class="bar">
+        <div class="field">
+          <label class="micro" for="f-name" style="position:absolute;left:-9999px">要清的網域</label>
+          <input type="text" id="f-name" spellcheck="false" autocapitalize="off"
+                 autocomplete="off" placeholder="example.com" required>
+        </div>
+        <label class="micro" for="f-type" style="position:absolute;left:-9999px">記錄類型</label>
+        <select id="f-type">
+          <option>A</option><option>AAAA</option><option>CNAME</option><option>MX</option>
+          <option>TXT</option><option>NS</option><option>CAA</option>
+        </select>
+        <button type="submit" id="f-go" class="ghost">清快取</button>
+      </div>
+      <p class="err" id="f-err" role="status" aria-live="polite"></p>
+    </form>
+
+    <div class="results" id="f-out" hidden></div>
+  </div>
+</section>
+
+<section class="last">
+  <div class="wrap">
+    <p class="micro" style="color:var(--ink-soft)">接上這台</p>
+    <h2>把裝置指過來</h2>
+    <p>這個端點走 TCP 443,和一般 HTTPS 流量無法區分,所以在封鎖 53 與 853 埠的網路裡仍然可用。</p>
+
+    <div class="endpoint">
+      <code id="doh-url">https://dns.example.com/dns-query</code>
+      <button type="button" id="copy">複製</button>
+    </div>
+
+    <div class="how">
+      <div>
+        <h3>macOS · iOS</h3>
+        <p>安裝加密 DNS 描述檔,或用選單列的 DNS 切換器。</p>
+        <p>系統原生支援 DoH,不需要額外 App。</p>
+      </div>
+      <div>
+        <h3>Firefox</h3>
+        <p>設定 → 隱私與安全性 → 啟用 DNS over HTTPS → 自訂,貼上上面的網址。</p>
+      </div>
+      <div>
+        <h3>Chrome · Edge</h3>
+        <p>設定 → 隱私權與安全性 → 安全 → 使用安全的 DNS → 自訂。</p>
+      </div>
+      <div>
+        <h3>路由器</h3>
+        <p>多數韌體不支援 DoH,需要在區網內跑一個轉發器再指過來。</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <p class="micro">為什麼這頁長這樣</p>
+    <p>會打開這頁的人,通常正好處在 DNS 壞掉的狀態。所以整頁不載入任何外部資源 —— 沒有 CDN 字型、沒有外部指令碼、沒有追蹤器。名稱解析失效時,這頁仍然完整可用。</p>
+  </div>
+</footer>
+
+<script>
+(() => {
+  "use strict";
+  const RESOLVERS = [
+    { key:"haco",       label:"dns.example.com", note:"本機" },
+    { key:"cloudflare", label:"Cloudflare",  note:"1.1.1.1" },
+    { key:"google",     label:"Google",      note:"8.8.8.8" },
+  ];
+  const $ = (id) => document.getElementById(id);
+  const race = $("race"), verdictBox = $("verdict");
+  const timers = new Map();
+  let runId = 0;
+
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) =>
+    ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
+
+  function shell() {
+    race.innerHTML = RESOLVERS.map((r) => `
+      <article class="panel idle" id="p-${r.key}">
+        <div class="panel-head">
+          <span class="name">${r.label}</span>
+          <span class="note">${r.note}</span>
+        </div>
+        <div class="lat"><span class="n">—</span><span class="u">ms</span></div>
+        <div class="meter"><i></i></div>
+        <div class="recs"><p class="skel">等待回應</p></div>
+        <div class="panel-foot"><span class="ttl"></span><span class="rcode"></span></div>
+      </article>`).join("");
+    verdictBox.innerHTML = "";
+    for (const t of timers.values()) clearInterval(t);
+    timers.clear();
+  }
+
+  function paint(r, slowest) {
+    const el = $("p-" + r.key);
+    if (!el) return;
+    el.classList.remove("idle");
+    el.querySelector(".lat .n").textContent = r.ms == null ? "—" : Math.round(r.ms);
+    el.querySelector(".meter i").style.width =
+      (r.ms == null ? 0 : Math.max(6, (r.ms / Math.max(slowest, 1)) * 100)) + "%";
+
+    const recs = el.querySelector(".recs");
+    if (r.error) {
+      recs.innerHTML = `<p class="skel">${esc(r.error)}</p>`;
+    } else if (!r.answers.length) {
+      recs.innerHTML = `<p class="skel">沒有這筆記錄</p>`;
+    } else {
+      recs.innerHTML = r.answers.slice(0, 6)
+        .map((a) => `<div class="rec">${esc(a)}</div>`).join("");
+    }
+
+    const rc = el.querySelector(".rcode");
+    rc.textContent = r.rcode || "";
+    rc.classList.toggle("bad", !!r.rcode && r.rcode !== "NOERROR");
+
+    const ttlEl = el.querySelector(".ttl");
+    if (r.ttl == null) { ttlEl.textContent = ""; return; }
+    let left = r.ttl;
+    const tick = () => {
+      if (left > 0) {
+        ttlEl.className = "ttl";
+        ttlEl.innerHTML = `TTL <b>${left}</b>s`;
+        left -= 1;
+      } else {
+        ttlEl.className = "ttl dead";
+        ttlEl.innerHTML = `TTL <b>已過期</b>`;
+        clearInterval(timers.get(r.key));
+      }
+    };
+    tick();
+    timers.set(r.key, setInterval(tick, 1000));
+  }
+
+  function verdict(all) {
+    const good = all.filter((r) => !r.error);
+    if (good.length < 2) return;
+    const sets = good.map((r) => JSON.stringify([...r.answers].sort()));
+    const same = new Set(sets).size === 1;
+    verdictBox.innerHTML = same
+      ? `<p class="verdict same"><span class="tag">一致</span><span>${good.length} 家解析器給出相同答案。</span></p>`
+      : `<p class="verdict diff"><span class="tag">不一致</span><span>各家答案不同 —— 記錄剛改過,或某一家的快取尚未過期。清快取可以加速收斂。</span></p>`;
+  }
+
+  async function resolve(name, type) {
+    const mine = ++runId;
+    shell();
+    const results = [];
+    let slowest = 1;
+    await Promise.all(RESOLVERS.map(async (r) => {
+      try {
+        const res = await fetch(
+          `/api/resolve?name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}&resolver=${r.key}`);
+        const data = await res.json();
+        if (mine !== runId) return;
+        if (!res.ok) throw new Error(data.error || "查詢失敗");
+        const one = data.results[0];
+        results.push(one);
+        slowest = Math.max(slowest, one.ms || 0);
+        for (const done of results) paint(done, slowest);
+      } catch (e) {
+        if (mine !== runId) return;
+        paint({ key:r.key, ms:null, answers:[], error:e.message, rcode:null, ttl:null }, slowest);
+      }
+    }));
+    if (mine === runId) verdict(results);
+  }
+
+  $("q-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const name = $("q-name").value.trim(), type = $("q-type").value;
+    const err = $("q-err"), go = $("q-go");
+    err.textContent = "";
+    if (!name) { err.textContent = "先輸入一個網域"; return; }
+    go.disabled = true; go.textContent = "解析中";
+    try { await resolve(name, type); }
+    catch (e2) { err.textContent = e2.message; }
+    finally { go.disabled = false; go.textContent = "解析"; }
+  });
+
+  $("f-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const name = $("f-name").value.trim(), type = $("f-type").value;
+    const err = $("f-err"), go = $("f-go"), out = $("f-out");
+    err.textContent = "";
+    if (!name) { err.textContent = "先輸入要清除的網域"; return; }
+    go.disabled = true; go.textContent = "清除中";
+    try {
+      const res = await fetch("/api/flush", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, type }),
+      });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error || "清除失敗");
+      const badge = (ok) => ok
+        ? `<span class="state ok">已清除</span>`
+        : `<span class="state no">失敗</span>`;
+      out.hidden = false;
+      out.innerHTML = `
+        <div class="row"><span class="who">本機解析器</span>
+          <span class="what">${esc(d.local.detail)}</span>${badge(d.local.ok)}</div>
+        <div class="row"><span class="who">Cloudflare</span>
+          <span class="what">${esc(d.cloudflare.detail)}</span>${badge(d.cloudflare.ok)}</div>
+        <div class="row"><span class="who">Google</span>
+          <span class="what">需要人工通過驗證碼 —
+            <a href="${esc(d.google.url)}" target="_blank" rel="noopener noreferrer">開啟已填好的表單</a></span>
+          <span class="state manual">待人工</span></div>`;
+      $("q-name").value = name;
+      $("q-type").value = type;
+      await resolve(name, type);
+    } catch (e2) {
+      err.textContent = e2.message;
+    } finally {
+      go.disabled = false; go.textContent = "清快取";
+    }
+  });
+
+  $("copy").addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    try {
+      await navigator.clipboard.writeText($("doh-url").textContent.trim());
+      btn.textContent = "已複製";
+    } catch { btn.textContent = "請手動選取"; }
+    setTimeout(() => { btn.textContent = "複製"; }, 1800);
+  });
+
+  shell();
+  resolve("github.com", "A");
+})();
+</script>
+</body>
+</html>
