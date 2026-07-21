@@ -111,6 +111,17 @@ final class Switcher: ObservableObject {
     @Published var problem: String?
     @Published var busy = false
 
+    private var poller: Timer?
+
+    init() {
+        // 啟動就問一次 — 否則選單列圖示會一直是問號,直到使用者第一次打開選單。
+        refresh()
+        // 定期同步:使用者也可能從系統設定直接改 DNS,圖示要跟得上。
+        poller = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refresh() }
+        }
+    }
+
     func refresh() {
         do {
             state = try Helper.send("status")
