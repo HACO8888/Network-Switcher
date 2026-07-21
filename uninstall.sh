@@ -9,6 +9,10 @@ service="$(/usr/sbin/networksetup -listnetworkserviceorder \
 	  '/^\(/{name=substr($0, index($0,")")+2)} $0 ~ "Device: " dev ")" {print name; exit}')"
 [ -n "${service:-}" ] && /usr/sbin/networksetup -setdnsservers "$service" Empty
 
+echo "→ 停用登入自動啟動"
+launchctl bootout "gui/$(id -u "${SUDO_USER:-$(stat -f %Su /dev/console)}")/tw.haco.dnsswitcher.app" 2>/dev/null
+rm -f /Library/LaunchAgents/tw.haco.dnsswitcher.app.plist
+
 echo "→ 卸載背景服務"
 for d in helper doh-haco doh-world loopback; do
 	plist="/Library/LaunchDaemons/tw.haco.dnsswitcher.$d.plist"

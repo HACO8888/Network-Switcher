@@ -16,6 +16,9 @@ FWD=/usr/local/libexec/dnsswitcher-forwarder
 [ -d "build/DNS Switcher.app" ] || { echo "還沒編譯。先跑:./build.sh"; exit 1; }
 
 DOH_HACO="https://dns.example.com/dns-query"
+# 校網會 reset 直連 cloudflare-dns.com / dns.google 的 TLS(SNI 過濾),
+# 所以「牆外的世界」也走自己的伺服器中繼 — 伺服器在牆外,替我們去問公開解析器。
+DOH_WORLD="https://dns.example.com/world-query"
 
 echo "→ 釘住上游 IP(避免轉發器要靠自己解析自己)"
 python3 - <<'PYEOF'
@@ -25,8 +28,6 @@ block = f"""{BEGIN}
 # 轉發器啟動時系統 DNS 已指向它自己,解析上游主機名會死鎖。
 # 這幾行把上游 IP 釘死,打斷這個循環。伺服器換 IP 時要一起改。
 203.0.113.10  dns.example.com
-1.1.1.1        cloudflare-dns.com
-8.8.8.8        dns.google
 {END}"""
 p = pathlib.Path("/etc/hosts")
 text = p.read_text()
@@ -93,9 +94,7 @@ daemon tw.haco.dnsswitcher.doh-haco \
 	"$FWD" --listen 127.0.0.1 --upstream "$DOH_HACO"
 
 daemon tw.haco.dnsswitcher.doh-world \
-	"$FWD" --listen 127.0.0.2 \
-	--upstream https://cloudflare-dns.com/dns-query \
-	--upstream https://dns.google/dns-query
+	"$FWD" --listen 127.0.0.2 --upstream "$DOH_WORLD"
 
 daemon tw.haco.dnsswitcher.helper /usr/local/libexec/dnsswitcher-helper
 
@@ -103,6 +102,25 @@ echo "→ 安裝 App"
 rm -rf "/Applications/DNS Switcher.app"
 cp -R "build/DNS Switcher.app" /Applications/
 chown -R "$REAL_USER" "/Applications/DNS Switcher.app"
+
+echo "→ 設定登入時自動啟動"
+AGENT=/Library/LaunchAgents/tw.haco.dnsswitcher.app.plist
+cat > "$AGENT" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+	<key>Label</key><string>tw.haco.dnsswitcher.app</string>
+	<key>ProgramArguments</key>
+	<array><string>/Applications/DNS Switcher.app/Contents/MacOS/DNS Switcher</string></array>
+	<key>RunAtLoad</key><true/>
+	<!-- 不設 KeepAlive — 選單裡的「結束」要真的能結束。 -->
+</dict></plist>
+EOF
+chown root:wheel "$AGENT"; chmod 644 "$AGENT"
+UID_OF_USER="$(id -u "$REAL_USER")"
+launchctl bootout "gui/$UID_OF_USER/tw.haco.dnsswitcher.app" 2>/dev/null || true
+launchctl bootstrap "gui/$UID_OF_USER" "$AGENT" 2>/dev/null || true
+echo "  ✓ tw.haco.dnsswitcher.app"
 
 sleep 3
 echo
@@ -118,6 +136,6 @@ echo "  轉發器回應測試"
 printf "    挖地道     127.0.0.1  "
 dig +short +time=3 +tries=1 @127.0.0.1 example.com 2>/dev/null | head -1 || true
 printf "    牆外的世界 127.0.0.2  "
-dig +short +time=3 +tries=1 @127.0.0.2 example.com 2>/dev/null | head -1 || true
+dig +short +time=4 +tries=1 @127.0.0.2 example.com 2>/dev/null | head -1 || true
 echo
 echo "完成。到 /Applications 開啟「DNS Switcher」,圖示會出現在選單列右側。"
