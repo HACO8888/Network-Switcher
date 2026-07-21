@@ -2,27 +2,40 @@
 //
 // 本身不需要 root。所有特權操作交給常駐的 helper daemon(unix socket)。
 
+import AppKit
 import SwiftUI
 
 // MARK: - 模式
 
 struct SwitchMode: Identifiable, Hashable {
+    /// 同時是 Resources 裡圖示的檔名(mode-<id>.png)。
     let id: String
-    let symbol: String
     let label: String
     let detail: String
 }
 
 let switchModes: [SwitchMode] = [
-    SwitchMode(id: "campus", symbol: "graduationcap", label: "校內解析器",
+    SwitchMode(id: "campus", label: "校內解析器",
                detail: "192.0.2.1 · 解得到校內資源"),
-    SwitchMode(id: "tunnel", symbol: "arrow.triangle.branch", label: "挖地道",
+    SwitchMode(id: "tunnel", label: "挖地道",
                detail: "自架加密 DNS · dns.example.com"),
-    SwitchMode(id: "outside", symbol: "globe", label: "牆外的世界",
-               detail: "公開加密 DNS · Cloudflare + Google"),
-    SwitchMode(id: "default", symbol: "arrow.uturn.backward", label: "原始狀態",
+    SwitchMode(id: "outside", label: "牆外的世界",
+               detail: "經自家伺服器中繼到公開解析器"),
+    SwitchMode(id: "default", label: "原始狀態",
                detail: "交還 DHCP"),
 ]
+
+/// 選單列圖示。標成 template 之後,系統會依選單列明暗自動反轉顏色。
+func modeIcon(_ modeID: String) -> NSImage {
+    let known = switchModes.contains { $0.id == modeID }
+    let image = known
+        ? NSImage(named: "mode-\(modeID)")
+        : NSImage(systemSymbolName: "questionmark", accessibilityDescription: nil)
+    let icon = image ?? NSImage()
+    icon.isTemplate = true
+    icon.size = NSSize(width: 18, height: 18)
+    return icon
+}
 
 // MARK: - 與 helper 溝通
 
@@ -120,9 +133,7 @@ final class Switcher: ObservableObject {
     }
 
     /// 選單列圖示 — 用目前模式決定,一眼看得出在哪個世界。
-    var symbol: String {
-        switchModes.first { $0.id == state.mode }?.symbol ?? "questionmark"
-    }
+    var icon: NSImage { modeIcon(state.mode) }
 }
 
 // MARK: - 介面
@@ -140,6 +151,7 @@ struct MenuContent: View {
             Button {
                 switcher.select(mode)
             } label: {
+                Image(nsImage: modeIcon(mode.id))
                 Text(verbatim: "\(switcher.state.mode == mode.id ? "✓ " : "   ")\(mode.label) — \(mode.detail)")
             }
             .disabled(switcher.busy)
@@ -169,7 +181,7 @@ struct DNSSwitcherApp: App {
             MenuContent(switcher: switcher)
                 .onAppear { switcher.refresh() }
         } label: {
-            Image(systemName: switcher.symbol)
+            Image(nsImage: switcher.icon)
         }
         .menuBarExtraStyle(.menu)
     }

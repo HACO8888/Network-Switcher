@@ -7,7 +7,13 @@ APP_NAME="DNS Switcher"
 BUNDLE="build/$APP_NAME.app"
 
 rm -rf build
-mkdir -p "$BUNDLE/Contents/MacOS"
+mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources"
+
+echo "→ 產生圖示"
+swiftc -O Sources/IconGen/main.swift -o build/icongen
+build/icongen build
+iconutil -c icns build/AppIcon.iconset -o "$BUNDLE/Contents/Resources/AppIcon.icns"
+cp build/Resources/mode-*.png "$BUNDLE/Contents/Resources/"
 
 echo "→ 編譯特權助手"
 swiftc -O Sources/Helper/main.swift -o build/dnsswitcher-helper
@@ -32,6 +38,7 @@ cat > "$BUNDLE/Contents/Info.plist" <<EOF
 	<key>CFBundleVersion</key><string>1</string>
 	<key>LSMinimumSystemVersion</key><string>13.0</string>
 	<key>LSUIElement</key><true/>
+	<key>CFBundleIconFile</key><string>AppIcon</string>
 </dict>
 </plist>
 EOF
