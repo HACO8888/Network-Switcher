@@ -129,13 +129,18 @@ return items.isEmpty ? seed : items
 跳板 `smart` + WARP 連線的狀態下:
 
 1. `tailscale status` 是 `Running`,peers 看得到
-2. 一般流量的對外 IP 是 WARP 的位址,不是 `203.0.113.10`
-3. `dig +short <peer>.tailnet-example.ts.net` 解得到 `100.x.y.z`
+2. `https://www.cloudflare.com/cdn-cgi/trace` 回 `warp=on`,且 `ip=` 不是 `203.0.113.10`
+   —— 用 `warp=` 而不是比對 IP:出口 IP 不是跳板,推不出它就是走了 WARP
+3. `dig +short <自己>.tailnet-example.ts.net` 解得到 `100.x.y.z`
 4. `Relay.routes()` 含 `192.200.0.0/24` 與 `199.165.136.0/24`
 5. helper 重啟後跳板自動回到 `smart`
 6. `/var/log/dnsswitcher-helper.log` 沒有「解不出網路服務」
 
-附一支 `scripts/verify-split.sh` 把 1–4 跑成一份輸出。
+`scripts/verify-split.sh` 把 1–4 跑成一份輸出,並逐條檢查 WARP 的排除清單。
+
+它**不會**驗證的一件事:控制平面那條只證明「連得到」,不證明走的是跳板。
+WARP 沒排除控制平面時,同一條檢查照樣 200,只是走 WARP。要分辨路徑
+得看排除清單那節有沒有全綠。
 
 ## 未驗證的風險
 
