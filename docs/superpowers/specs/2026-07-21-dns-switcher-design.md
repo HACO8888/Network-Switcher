@@ -8,14 +8,14 @@
 
 | Port | 校網 → 外部 | 說明 |
 |---|---|---|
-| 53（UDP/TCP）| ❌ 僅放行 192.0.0.0/16 | 只有校內 resolver 可用 |
+| 53（UDP/TCP）| ❌ 僅放行 <校內位址>/16 | 只有校內 resolver 可用 |
 | 853（DoT 標準埠）| ❌ 全擋 | 明確針對加密 DNS |
 | 5353 | ❌ 全擋 | |
 | 52 / 80 / 443 / 8443 | ✅ 通 | |
 
 結論：**DoH over 443 是唯一穩定可行的加密 DNS 路徑**。原本「架在 port 52」的構想雖然埠是通的，但流量未加密、且校方隨時可加封；443 的 DoH 與一般 HTTPS 無法區分。
 
-補充實測：`192.168.1.1` 是使用者自己的 UniFi 閘道（DHCP `domain_name = lan.example.com`），不是校方設備。校方 resolver 為 `192.0.2.1` / `192.0.2.2`。
+補充實測：`192.168.1.1` 是使用者自己的 UniFi 閘道（DHCP `domain_name = lan.example.com`），不是校方設備。校方另有自己的 resolver。
 
 ## 目標
 
@@ -59,7 +59,7 @@ macOS 選單列 App，一鍵切換四種 DNS 模式。
    1.1.1.1        cloudflare-dns.com
    8.8.8.8        dns.google
    ```
-2. 轉發器明確指定 `--bootstrap 192.0.2.1:53,1.1.1.1:53`（校內 resolver 優先，離開校網時 fallback）
+2. 轉發器明確指定 `--bootstrap <校內 resolver>:53,1.1.1.1:53`（校內 resolver 優先，離開校網時 fallback）
 
 ### 3. 特權元件與選單列 App
 
