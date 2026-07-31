@@ -28,7 +28,7 @@ TCP 連得上、DNS 也解得到,但 TLS Client Hello 一帶上已知 DoH 供應
 | dns.adguard-dns.com · doh.sb | ✅ 還沒被列入 |
 | **dns.example.com** | ✅ 私人網域,不在名單上 |
 
-完整的封鎖實測(埠、SNI、DNS 沉洞三種手法逐一分辨)見 [docs/campus-blocking.md](docs/campus-blocking.md)。
+完整的封鎖實測(埠、SNI、DNS 沉洞三種手法逐一分辨)見 [docs/campus-blocking.md](docs/campus-blocking.md);所有要處理的位址(Tailscale 控制平面、88 個 DERP 節點、Cloudflare 端點)整理在 [docs/endpoints.md](docs/endpoints.md),可用 `./scripts/dump-endpoints.sh` 重新產生。
 
 結論:**只有自架網域可靠**。連「牆外的世界」模式也得經由自己的伺服器中繼 —— 校內看到的永遠只有 `dns.example.com`,伺服器在牆外替你去問公開解析器。
 

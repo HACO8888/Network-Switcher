@@ -68,10 +68,23 @@ for r in (d.get("Regions") or {}).values():
 }
 
 SOCKET=/var/run/tw.haco.networkswitcher.sock
-# 跳板主機從 helper 的設定讀,不寫死 —— 寫死的話換一台機器就會拿別人的位址來比對。
-RELAY_HOST="$(sed -n 's/^host=.*@//p' \
-	"/Library/Application Support/Network Switcher/relay.conf" 2>/dev/null | head -1)"
-RELAY_HOST="${RELAY_HOST:-0.0.0.0}"
+
+# 先把 status 拿回來 —— 跳板主機要從它推導,而不是讀 relay.conf:
+# 那個檔是 600 root-only(裡面有主機位址與金鑰路徑),這支腳本以一般權限跑,
+# 讀不到就會靜默退回預設值,然後拿一個假位址去比對 WARP 的排除清單,
+# 報出「排除清單缺 0.0.0.0/32」這種看不懂的錯。
+if [[ -S "$SOCKET" ]]; then
+	STATUS_JSON="$(printf 'status\n' | nc -U "$SOCKET" 2>/dev/null)"
+else
+	STATUS_JSON=""
+fi
+RELAY_HOST="$(printf '%s' "$STATUS_JSON" | python3 -c '
+import json, sys
+try:
+    print((json.load(sys.stdin).get("relayTarget") or "").split("@")[-1])
+except Exception:
+    print("")
+' 2>/dev/null)"
 WARP_STATUS=""   # 沒裝 warp-cli 時分流那節仍要讀得到,set -u 會抓未定義
 # 種子路由。缺任何一條,Tailscale 登入就會在這條線路上被 reset。
 REQUIRED_ROUTES=(192.200.0.0/24 199.165.136.0/24)
@@ -87,7 +100,6 @@ REQUIRED_EXCLUDES=(
 	2606:b740:49::/48
 	199.165.136.0/24
 	2606:b740:1::/48
-	"$RELAY_HOST/32"
 )
 REQUIRED_EXCLUDE_HOSTS=(
 	controlplane.tailscale.com
@@ -103,12 +115,9 @@ echo ""
 # ── 跳板 ────────────────────────────────────────────────────────────────
 category "跳板"
 
-if [[ ! -S "$SOCKET" ]]; then
-	item; log_error "助手沒有在執行(${_CLI_BLUE}$SOCKET${_CLI_NC} 不存在)"
+if [[ -z "$STATUS_JSON" ]]; then
+	item; log_error "助手沒有回應(${_CLI_BLUE}$SOCKET${_CLI_NC})"
 	item; log_info "重跑安裝:${_CLI_BLUE}sudo ./install.sh${_CLI_NC}"
-	STATUS_JSON=""
-else
-	STATUS_JSON="$(printf 'status\n' | nc -U "$SOCKET" 2>/dev/null)"
 fi
 
 if [[ -n "$STATUS_JSON" ]]; then
@@ -184,6 +193,10 @@ else
 	fi
 
 	SETTINGS="$(warp-cli settings 2>/dev/null | tr '[:upper:]' '[:lower:]')"
+	# 跳板主機的排除是必要的(否則 SSH 會包在 WARP 裡面),但只有在
+	# 真的問得到位址時才檢查 —— 拿預設值去比對只會產生看不懂的紅字。
+	if [[ -n "$RELAY_HOST" ]]; then REQUIRED_EXCLUDES+=("$RELAY_HOST/32"); fi
+
 	if [[ -z "$SETTINGS" ]]; then
 		item; log_error "讀不到 warp-cli settings"
 	else
