@@ -42,9 +42,35 @@ cat > "$BUNDLE/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-# 沒有 Developer ID 也要簽 — ad-hoc 簽章讓 Gatekeeper 願意執行本機編譯的程式。
-codesign --force --sign - "$BUNDLE" >/dev/null 2>&1 || true
-codesign --force --sign - build/networkswitcher-helper >/dev/null 2>&1 || true
-codesign --force --sign - build/networkswitcher-forwarder >/dev/null 2>&1 || true
+# 有 Developer ID 就用它簽,沒有就退回 ad-hoc。
+#
+# 兩者的差別不只是「有沒有警告」:ad-hoc 簽的東西沒有穩定身分,
+# 沒辦法公證、也沒辦法用 SMAppService 註冊特權服務。
+# 但 repo 要對沒有憑證的人也能用,所以是偵測而不是強制。
+SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null |
+	sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)"
+
+sign() { # $1=要簽的路徑
+	if [ -z "${SIGN_ID:-}" ]; then
+		codesign --force --sign - "$1" >/dev/null 2>&1 || true
+	else
+		# --options runtime 是公證的前提;--timestamp 需要網路。
+		codesign --force --options runtime --timestamp \
+			--sign "$SIGN_ID" "$1" >/dev/null 2>&1 || {
+			echo "  ⚠ 簽章失敗($1)—— 第一次可能會跳鑰匙圈授權,選「總是允許」再重跑"
+		}
+	fi
+}
+
+sign build/networkswitcher-helper
+sign build/networkswitcher-forwarder
+# App bundle 最後簽 —— 裡面的東西改過之後外層簽章就失效了。
+sign "$BUNDLE"
+
+if [ -n "${SIGN_ID:-}" ]; then
+	echo "  簽章:$SIGN_ID"
+else
+	echo "  簽章:ad-hoc(沒有 Developer ID,無法公證)"
+fi
 
 echo "✓ 完成:$BUNDLE"

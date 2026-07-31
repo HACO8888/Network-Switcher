@@ -56,8 +56,22 @@ hdiutil create \
 
 rm -rf "$STAGING"
 
-# 沒有 Developer ID 也要簽 — ad-hoc 簽章讓 Gatekeeper 願意執行本機編譯的程式。
-codesign --force --sign - "$DMG" >/dev/null 2>&1 || true
+# dmg 也要簽。公證是對 dmg 做的,而公證前提是它由 Developer ID 簽過。
+SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null |
+	sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)"
+if [ -n "${SIGN_ID:-}" ]; then
+	codesign --force --timestamp --sign "$SIGN_ID" "$DMG" >/dev/null 2>&1 &&
+		echo "  簽章:$SIGN_ID"
+	echo
+	echo "  接著公證(第一次要先存憑證):"
+	echo "    xcrun notarytool store-credentials notary \\"
+	echo "      --apple-id <你的 Apple ID> --team-id BMRNGRW6CG --password <app 專用密碼>"
+	echo "    xcrun notarytool submit \"$DMG\" --keychain-profile notary --wait"
+	echo "    xcrun stapler staple \"$DMG\""
+else
+	codesign --force --sign - "$DMG" >/dev/null 2>&1 || true
+	echo "  簽章:ad-hoc(沒有 Developer ID,別人下載會被 Gatekeeper 擋)"
+fi
 
 SIZE="$(du -h "$DMG" | awk '{print $1}')"
 echo "✓ 完成:$DMG ($SIZE)"

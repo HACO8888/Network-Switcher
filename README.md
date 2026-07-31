@@ -259,6 +259,10 @@ DNS 部分不需要任何第三方套件,轉發器是這個專案自己的 Swift
 
 打包成 dmg:`./package.sh`
 
+有 **Developer ID Application** 憑證的話,`build.sh` 與 `package.sh` 會自動偵測並用它簽
+(含 hardened runtime 與時間戳,公證的前提);沒有就退回 ad-hoc —— 本機跑得起來,
+但別人下載會被 Gatekeeper 擋。`package.sh` 完成時會印出公證要下的指令。
+
 移除:`sudo ./uninstall.sh`(舊版 `DNS Switcher` 的殘留也會一併清掉)
 
 ## 架構
