@@ -253,6 +253,8 @@ brew install sshuttle      # 跳板功能需要
 sudo ./install.sh
 ```
 
+需要 **macOS 14 以上**(介面用了 `@Observable` 與 `ContentUnavailableView`)。
+
 DNS 部分不需要任何第三方套件,轉發器是這個專案自己的 Swift 程式。
 
 打包成 dmg:`./package.sh`

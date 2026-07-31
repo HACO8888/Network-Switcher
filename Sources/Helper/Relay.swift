@@ -528,6 +528,7 @@ enum Relay {
             "relayWatch": watchList(),
             "relayTarget": sshTarget,
             "relayNetwork": RelayAuto.currentNetworkLabel(),
+            "relayVerdict": RelayAuto.currentVerdict(),
         ]
     }
 

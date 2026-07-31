@@ -64,6 +64,16 @@ enum RelayAuto {
         return Identity(gateway: gateway, mac: mac, interface: interface)
     }
 
+    /// 這個網路的判定結果,給介面說明「跳板為什麼是開的」。
+    ///
+    /// 沒有這個的話,面板只能顯示「跳板:智慧」——使用者看不出那是自己選的
+    /// 還是自動判斷的結果,更看不出判斷的依據。
+    static func currentVerdict() -> String {
+        guard let id = identity(), let pin = pins()[id.key] else { return "unknown" }
+        guard Date().timeIntervalSince(pin.checked) < pinLifetime else { return "stale" }
+        return pin.blocked ? "blocked" : "open"
+    }
+
     /// 給選單顯示用的短標籤。有快取 —— 這條在每十秒一次的 status 路徑上,
     /// 而 status 是單執行緒序列處理的,能少跑一個子行程就少跑一個。
     private nonisolated(unsafe) static var labelCache: (value: String, at: Date)?

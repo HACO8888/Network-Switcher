@@ -2,9 +2,14 @@
 //
 // 本身不需要 root。所有特權操作交給常駐的 helper daemon(unix socket)。
 //
-// 選單的排版原則:最上面一行回答「現在到底是什麼狀態」,底下才是可以按的東西。
-// 舊版把四個模式擺在最上面、狀態塞在中間,結果最常做的事(看一眼確認沒事)
-// 反而要先讀完一串選項。
+// 介面的兩個原則:
+//
+// 1. **選單列圖示表達跳板狀態,不是 DNS 模式。** DNS 模式是使用者手動選的、很少變;
+//    跳板是自動判斷的、而且會壞(SSH 一斷 sshuttle 就結束)。一眼要看到的是後者。
+//    盾牌的填充程度剛好對應 off / smart / all 三級。
+//
+// 2. **面板要回答「為什麼」,不只是「是什麼」。** 只顯示「跳板:智慧」的話,
+//    使用者看不出那是自己選的還是自動判斷的,更看不出判斷依據。
 
 import AppKit
 import SwiftUI
@@ -12,17 +17,14 @@ import SwiftUI
 // MARK: - 模式
 
 struct SwitchMode: Identifiable, Hashable {
-    /// 同時是 Resources 裡圖示的檔名(mode-<id>.png)。
     let id: String
     let label: String
     let detail: String
 }
 
 let switchModes: [SwitchMode] = [
-    SwitchMode(id: "outside", label: "牆外的世界",
-               detail: "經自家伺服器中繼到公開解析器"),
-    SwitchMode(id: "default", label: "原始狀態",
-               detail: "交還 DHCP"),
+    SwitchMode(id: "outside", label: "牆外的世界", detail: "經自家伺服器中繼到公開解析器"),
+    SwitchMode(id: "default", label: "原始狀態", detail: "交還 DHCP"),
 ]
 
 /// 跳板要怎麼決定。auto 交給 helper 判斷,其餘是手動釘死。
@@ -38,31 +40,6 @@ let relayChoices: [RelayChoice] = [
     RelayChoice(id: "smart", label: "智慧", detail: "Tailscale + 你指定的目的地"),
     RelayChoice(id: "all", label: "全部", detail: "所有 TCP 走跳板"),
 ]
-
-/// 選單列圖示。標成 template 之後,系統會依選單列明暗自動反轉顏色。
-func modeIcon(_ modeID: String) -> NSImage {
-    let known = switchModes.contains { $0.id == modeID }
-    let image = known
-        ? NSImage(named: "mode-\(modeID)")
-        : NSImage(systemSymbolName: "questionmark", accessibilityDescription: nil)
-    return decorate(image)
-}
-
-/// 助手本身出問題時的圖示。
-///
-/// 以前不管是「助手掛了」還是「DNS 是你自己在系統設定裡填的」,選單列都是同一個問號,
-/// 分不出來 —— 而這兩件事該做的處置完全不同。壞掉用驚嘆號,問號留給真正的未知模式。
-func troubleIcon() -> NSImage {
-    decorate(NSImage(systemSymbolName: "exclamationmark.triangle",
-                     accessibilityDescription: nil))
-}
-
-private func decorate(_ image: NSImage?) -> NSImage {
-    let icon = image ?? NSImage()
-    icon.isTemplate = true
-    icon.size = NSSize(width: 18, height: 18)
-    return icon
-}
 
 // MARK: - 與 helper 溝通
 
@@ -87,28 +64,23 @@ struct HelperState {
     var relayRunning: Bool = false
     var relayRoutes: [String] = []
     var relayNetwork: String = ""
+    var relayVerdict: String = "unknown"
     var tailscale: String = "unknown"
     var tailscaleWarnings: Int = 0
 
-    var modeLabel: String {
-        switchModes.first { $0.id == mode }?.label ?? "自訂"
-    }
+    var modeLabel: String { switchModes.first { $0.id == mode }?.label ?? "自訂" }
+    var relayLabel: String { relayChoices.first { $0.id == relayMode }?.label ?? "關閉" }
+    var policyLabel: String { relayChoices.first { $0.id == relayPolicy }?.label ?? "自動" }
 
-    /// 「自動(智慧)」— 使用者要的跟實際結果是兩件事,兩個都要看得到。
-    /// 只顯示其中一個的話,自動判斷把跳板關掉時看起來會像是使用者自己關的。
-    var relayLabel: String {
-        let effective = relayChoices.first { $0.id == relayMode }?.label ?? "關閉"
-        guard relayPolicy == "auto" else { return "跳板\(effective)" }
-        return "跳板自動(\(effective))"
-    }
-
-    /// nil 代表這台根本沒裝 Tailscale,那就不要在選單上佔一格。
-    var tailscaleLabel: String? {
+    var tailscaleInstalled: Bool { tailscale != "absent" }
+    var tailscaleHealthy: Bool { tailscale == "Running" && tailscaleWarnings == 0 }
+    var tailscaleLabel: String {
         switch tailscale {
-        case "absent": nil
-        case "Running": tailscaleWarnings == 0 ? "Tailscale ✓" : "Tailscale ⚠ \(tailscaleWarnings)"
-        case "Stopped": "Tailscale 停用"
-        default: "Tailscale \(tailscale)"
+        case "absent": "未安裝"
+        case "Running": tailscaleWarnings == 0 ? "正常" : "\(tailscaleWarnings) 個警告"
+        case "Stopped": "已停用"
+        case "NoState": "連線中"
+        default: tailscale
         }
     }
 }
@@ -117,7 +89,6 @@ enum Helper {
     static let path = "/var/run/tw.haco.networkswitcher.sock"
 
     /// 切換模式時助手要實際查詢解析器通不通,慢的時候要十幾秒。
-    /// 自動跳板的偵測也在這條路徑上,所以不能抓太短。
     /// 但也不能無限等 —— 助手若卡住,這裡沒有上限就會一路卡著不放。
     static let timeoutSeconds = 45
 
@@ -132,6 +103,7 @@ enum Helper {
             relayRunning: json["relayRunning"] as? Bool ?? false,
             relayRoutes: json["relayRoutes"] as? [String] ?? [],
             relayNetwork: json["relayNetwork"] as? String ?? "",
+            relayVerdict: json["relayVerdict"] as? String ?? "unknown",
             tailscale: json["tailscale"] as? String ?? "unknown",
             tailscaleWarnings: json["tailscaleWarnings"] as? Int ?? 0
         )
@@ -144,10 +116,8 @@ enum Helper {
         defer { close(fd) }
 
         var timeout = timeval(tv_sec: timeoutSeconds, tv_usec: 0)
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
-                   socklen_t(MemoryLayout<timeval>.size))
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout,
-                   socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
@@ -186,15 +156,16 @@ enum Helper {
 // MARK: - 狀態
 
 @MainActor
-final class Switcher: ObservableObject {
-    @Published var state = HelperState()
-    @Published var problem: String?
-    @Published var busy = false
+@Observable
+final class Switcher {
+    var state = HelperState()
+    var problem: String?
+    var busy = false
 
-    private var poller: Timer?
+    @ObservationIgnored private var poller: Timer?
 
     init() {
-        // 啟動就問一次 — 否則選單列圖示會一直是問號,直到使用者第一次打開選單。
+        // 啟動就問一次 — 否則選單列圖示會停在預設值,直到使用者第一次打開面板。
         refresh()
         // 定期同步:使用者也可能從系統設定直接改 DNS,圖示要跟得上。
         poller = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
@@ -205,16 +176,11 @@ final class Switcher: ObservableObject {
     /// 所有與助手的往返都走背景執行緒。
     ///
     /// 助手切換模式前會實際發查詢確認解析器活著,慢的時候要十幾秒。
-    /// 這件事若留在主執行緒上做,整個選單會凍住 —— 使用者只會看到 App 當掉。
+    /// 這件事若留在主執行緒上做,整個面板會凍住 —— 使用者只會看到 App 當掉。
     private func perform(_ command: String, busywait: Bool) {
         if busywait { busy = true }
         Task.detached(priority: .userInitiated) { [weak self] in
-            let outcome: Result<HelperState, Error>
-            do {
-                outcome = .success(try Helper.send(command))
-            } catch {
-                outcome = .failure(error)
-            }
+            let outcome = Result { try Helper.send(command) }
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 switch outcome {
@@ -230,29 +196,249 @@ final class Switcher: ObservableObject {
     }
 
     func refresh() { perform("status", busywait: false) }
-
     func select(_ mode: SwitchMode) { perform("set \(mode.id)", busywait: true) }
-
     func selectRelay(_ choice: RelayChoice) { perform("relay \(choice.id)", busywait: true) }
 
-    /// 選單列圖示 — 用目前模式決定,一眼看得出在哪個世界。
-    /// 助手連不上時改用警告圖示,才不會跟「未知模式」混在一起。
-    var icon: NSImage { problem == nil ? modeIcon(state.mode) : troubleIcon() }
+    // MARK: 給介面用的衍生值
 
-    /// 最上面那一行。壞掉的時候直接講壞在哪,不要還在報告 DNS 模式。
-    var headline: String {
-        if let problem { return problem }
-        var parts = [state.modeLabel, state.relayLabel]
-        if let ts = state.tailscaleLabel { parts.append(ts) }
-        return parts.joined(separator: " · ")
+    /// 選單列圖示。盾牌的填充程度對應跳板的三個狀態,一眼看得出保護到什麼程度。
+    ///
+    /// 助手連不上用三角驚嘆號(App 自己壞了),Tailscale 有警告用盾牌加驚嘆號
+    /// (該被保護的東西壞了)—— 這兩件事該做的處置完全不同,不能共用一個圖示。
+    /// 舊版兩者都是問號,分不出來。
+    var iconName: String {
+        if problem != nil { return "exclamationmark.triangle" }
+        if state.tailscaleInstalled, state.tailscale != "Stopped", !state.tailscaleHealthy {
+            return "exclamationmark.shield"
+        }
+        switch state.relayMode {
+        case "smart": return "shield.lefthalf.filled"
+        case "all": return "shield.fill"
+        default: return "shield"
+        }
     }
 
-    /// 第二行:這些狀態是掛在哪個網路上的。
-    var subline: String {
+    var headline: String {
+        if problem != nil { return "助手連不上" }
+        switch state.relayMode {
+        case "smart": return "跳板已啟用"
+        case "all": return "全部流量走跳板"
+        default: return "全部直連"
+        }
+    }
+
+    /// 第二行回答「為什麼是這個狀態」。
+    var reason: String {
+        if let problem { return problem }
+        guard state.relayPolicy == "auto" else {
+            return "手動釘死在「\(state.policyLabel)」,換網路不會自己調整"
+        }
+        switch state.relayVerdict {
+        case "blocked": return "自動判斷:這個網路會擋 Tailscale"
+        case "open": return "自動判斷:這個網路沒有擋,不需要跳板"
+        case "stale": return "自動判斷:上次的結果過期了,下次會重測"
+        default: return "自動判斷:還沒測過這個網路"
+        }
+    }
+}
+
+// MARK: - 狀態面板
+
+/// 三個並排的狀態格。標籤小、值大 —— 掃視時眼睛先落在值上面。
+private struct StatTile: View {
+    let title: String
+    let value: String
+    let symbol: String
+    var tint: Color = .secondary
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 4) {
+                Image(systemName: symbol)
+                    .font(.caption2)
+                    .foregroundStyle(tint)
+                    .accessibilityHidden(true)
+                Text(title)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Text(value)
+                .font(.callout.weight(.medium))
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 7)
+        .padding(.horizontal, 9)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 7))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(title):\(value)")
+    }
+}
+
+struct StatusPanel: View {
+    @Bindable var switcher: Switcher
+    @Environment(\.openWindow) private var openWindow
+
+    private var s: HelperState { switcher.state }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+            Divider().padding(.vertical, 10)
+            tiles
+            networkRow
+            Divider().padding(.vertical, 10)
+            controls
+            Divider().padding(.vertical, 10)
+            footer
+        }
+        .padding(14)
+        .frame(width: 330)
+    }
+
+    // MARK: 標頭
+
+    private var header: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: switcher.iconName)
+                .font(.title2)
+                .foregroundStyle(switcher.problem == nil ? Color.accentColor : Color.red)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(switcher.headline)
+                    .font(.headline)
+                Text(switcher.reason)
+                    .font(.caption)
+                    .foregroundStyle(switcher.problem == nil ? Color.secondary : Color.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+
+            if switcher.busy {
+                ProgressView().controlSize(.small)
+            }
+        }
+    }
+
+    // MARK: 三個狀態格
+
+    private var tiles: some View {
+        HStack(spacing: 7) {
+            StatTile(title: "DNS", value: s.modeLabel, symbol: "globe")
+            StatTile(
+                title: "跳板",
+                value: s.relayRunning ? "\(s.relayLabel) · \(s.relayRoutes.count)" : s.relayLabel,
+                symbol: "arrow.triangle.branch",
+                tint: s.relayRunning ? .accentColor : .secondary
+            )
+            if s.tailscaleInstalled {
+                StatTile(
+                    title: "Tailscale",
+                    value: s.tailscaleLabel,
+                    symbol: s.tailscaleHealthy
+                        ? "checkmark.circle.fill" : "exclamationmark.circle.fill",
+                    tint: s.tailscaleHealthy ? .green : .orange
+                )
+            }
+        }
+    }
+
+    private var networkRow: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "cable.connector")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            Text(networkText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .padding(.top, 9)
+        .accessibilityLabel("目前網路:\(networkText)")
+    }
+
+    private var networkText: String {
         var parts: [String] = []
-        if !state.service.isEmpty { parts.append(state.service) }
-        if !state.relayNetwork.isEmpty { parts.append(state.relayNetwork) }
-        return parts.joined(separator: " · ")
+        if !s.service.isEmpty { parts.append(s.service) }
+        if !s.relayNetwork.isEmpty { parts.append(s.relayNetwork) }
+        return parts.isEmpty ? "沒有使用中的網路" : parts.joined(separator: " · ")
+    }
+
+    // MARK: 控制
+
+    private var controls: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            LabeledContent("DNS") {
+                Picker("DNS", selection: dnsBinding) {
+                    ForEach(switchModes) { Text($0.label).tag($0.id) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+            LabeledContent("跳板") {
+                Picker("跳板", selection: relayBinding) {
+                    ForEach(relayChoices) { Text($0.label).tag($0.id) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+        }
+        .font(.caption)
+        .disabled(switcher.busy)
+    }
+
+    /// 綁定回讀的是「目前狀態」,寫入才送指令 —— 助手拒絕時畫面會自己彈回去,
+    /// 因為下一次輪詢帶回來的仍是舊值。不需要另外做失敗回滾。
+    private var dnsBinding: Binding<String> {
+        Binding(
+            get: { s.mode },
+            set: { id in
+                guard let m = switchModes.first(where: { $0.id == id }) else { return }
+                switcher.select(m)
+            }
+        )
+    }
+
+    private var relayBinding: Binding<String> {
+        Binding(
+            get: { s.relayPolicy },
+            set: { id in
+                guard let c = relayChoices.first(where: { $0.id == id }) else { return }
+                switcher.selectRelay(c)
+            }
+        )
+    }
+
+    // MARK: 底部
+
+    private var footer: some View {
+        HStack(spacing: 8) {
+            Button {
+                NSApp.activate(ignoringOtherApps: true)
+                openWindow(id: "relay-manager")
+            } label: {
+                Label("路由與網域", systemImage: "list.bullet.rectangle")
+            }
+
+            Spacer(minLength: 0)
+
+            Button {
+                switcher.refresh()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+            }
+            .help("重新檢查")
+            .accessibilityLabel("重新檢查")
+
+            Button("結束") { NSApplication.shared.terminate(nil) }
+                .keyboardShortcut("q")
+        }
+        .buttonStyle(.borderless)
+        .font(.caption)
     }
 }
 
@@ -271,20 +457,29 @@ struct RelayEntry: Identifiable, Hashable {
         default: "自訂"
         }
     }
+
+    var badgeTint: Color {
+        switch kind {
+        case "seed": .secondary
+        case "derp": .blue
+        default: .green
+        }
+    }
+
     /// 只有內建種子刪不掉 —— 它一定會被加回來。DERP 刪得掉:
     /// 判定被擋時才會重新補,換到不擋的網路之後就該清得乾淨。
     var removable: Bool { kind != "seed" }
 }
 
 @MainActor
-final class RelayLists: ObservableObject {
-    @Published var routes: [RelayEntry] = []
-    @Published var watch: [RelayEntry] = []
-    @Published var problem: String?
-    @Published var busy = false
+@Observable
+final class RelayLists {
+    var routes: [RelayEntry] = []
+    var watch: [RelayEntry] = []
+    var problem: String?
+    var busy = false
 
     func reload() { run("relay-list") }
-
     func addRoute(_ cidr: String) { run("route-add \(cidr)") }
     func removeRoute(_ cidr: String) { run("route-del \(cidr)") }
     func removeWatch(_ host: String) { run("watch-del \(host)") }
@@ -294,11 +489,8 @@ final class RelayLists: ObservableObject {
     private func run(_ command: String) {
         busy = true
         problem = nil
-        Task.detached(priority: .userInitiated) {
-            let outcome: Result<[String: Any], Error>
-            do { outcome = .success(try Helper.sendRaw(command)) }
-            catch { outcome = .failure(error) }
-
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let outcome = Result { try Helper.sendRaw(command) }
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.busy = false
@@ -307,10 +499,7 @@ final class RelayLists: ObservableObject {
                     self.problem = error.localizedDescription
                 case .success(let json):
                     // relay-add 回的是 status 的形狀,沒有清單 —— 那就再要一次。
-                    guard json["routeItems"] != nil else {
-                        self.reload()
-                        return
-                    }
+                    guard json["routeItems"] != nil else { self.reload(); return }
                     self.apply(json)
                 }
             }
@@ -329,23 +518,65 @@ final class RelayLists: ObservableObject {
     }
 }
 
+private struct EntryRow: View {
+    let entry: RelayEntry
+    let disabled: Bool
+    let remove: (String) -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(entry.value)
+                .font(.system(.callout, design: .monospaced))
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 8)
+            Text(entry.badge)
+                .font(.caption2)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(entry.badgeTint.opacity(0.15), in: Capsule())
+                .foregroundStyle(entry.badgeTint)
+            if entry.removable {
+                Button(role: .destructive) {
+                    remove(entry.value)
+                } label: {
+                    Image(systemName: "minus.circle")
+                }
+                .buttonStyle(.borderless)
+                .disabled(disabled)
+                .help("移除")
+                .accessibilityLabel("移除 \(entry.value)")
+            } else {
+                // 佔位,讓有沒有刪除鈕的列對齊 —— 不然清單右緣會參差不齊。
+                Image(systemName: "minus.circle")
+                    .opacity(0)
+                    .accessibilityHidden(true)
+            }
+        }
+        .padding(.vertical, 1)
+    }
+}
+
 struct RelayManagerView: View {
-    @StateObject private var lists = RelayLists()
+    @State private var lists = RelayLists()
     @State private var newRoute = ""
     @State private var newHost = ""
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             if let problem = lists.problem {
-                Text(problem)
+                Label(problem, systemImage: "exclamationmark.triangle.fill")
                     .font(.callout)
                     .foregroundStyle(.red)
                     .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             section(
                 title: "路由",
-                note: "這些目的地走跳板,其餘直連。內建與 DERP 由程式維護,刪了會被加回來。",
+                note: "這些目的地走跳板,其餘直連。內建與 DERP 由程式維護。",
+                empty: "路由表是空的",
+                emptyHint: "跳板開起來之後會自動補上 Tailscale 的基礎設施。",
                 entries: lists.routes,
                 remove: lists.removeRoute,
                 field: $newRoute,
@@ -357,6 +588,8 @@ struct RelayManagerView: View {
             section(
                 title: "監看網域",
                 note: "會先測直連,確認被擋才把該網域的位址加進路由。",
+                empty: "沒有監看目標",
+                emptyHint: "加一個常連不上的網域,讓探測器判斷它是不是被擋了。",
                 entries: lists.watch,
                 remove: lists.removeWatch,
                 field: $newHost,
@@ -365,128 +598,80 @@ struct RelayManagerView: View {
                 submit: { lists.addWatch(newHost); newHost = "" }
             )
         }
-        .padding(20)
-        .frame(width: 460, height: 560)
-        .onAppear { lists.reload() }
+        .padding(18)
+        .frame(width: 480, height: 600)
+        .task { lists.reload() }
     }
 
     @ViewBuilder
     private func section(
-        title: String, note: String, entries: [RelayEntry],
+        title: String, note: String, empty: String, emptyHint: String,
+        entries: [RelayEntry],
         remove: @escaping (String) -> Void,
         field: Binding<String>, placeholder: String, action: String,
         submit: @escaping () -> Void
     ) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack {
+            HStack(alignment: .firstTextBaseline) {
                 Text(title).font(.headline)
+                Text("\(entries.count)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(.quaternary.opacity(0.6), in: Capsule())
                 Spacer()
-                Text(verbatim: "\(entries.count)").foregroundStyle(.secondary)
+                if lists.busy { ProgressView().controlSize(.small) }
             }
             Text(note).font(.caption).foregroundStyle(.secondary)
 
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(entries) { entry in
-                        HStack {
-                            Text(verbatim: entry.value)
-                                .font(.system(.body, design: .monospaced))
-                            Spacer()
-                            Text(entry.badge)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            if entry.removable {
-                                Button {
-                                    remove(entry.value)
-                                } label: {
-                                    Image(systemName: "minus.circle")
-                                }
-                                .buttonStyle(.borderless)
-                                .disabled(lists.busy)
-                            }
-                        }
-                        .padding(.vertical, 3)
-                        Divider()
+            Group {
+                if entries.isEmpty {
+                    ContentUnavailableView {
+                        Label(empty, systemImage: "tray")
+                    } description: {
+                        Text(emptyHint)
                     }
+                } else {
+                    List(entries) { entry in
+                        EntryRow(entry: entry, disabled: lists.busy, remove: remove)
+                    }
+                    .listStyle(.inset)
                 }
             }
-            .frame(maxHeight: 180)
+            .frame(height: 190)
 
-            HStack {
+            HStack(spacing: 8) {
                 TextField(placeholder, text: field)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit(submit)
                 Button(action, action: submit)
-                    .disabled(lists.busy || field.wrappedValue.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(lists.busy
+                        || field.wrappedValue.trimmingCharacters(in: .whitespaces).isEmpty)
             }
         }
     }
 }
 
-// MARK: - 介面
-
-struct MenuContent: View {
-    @ObservedObject var switcher: Switcher
-    @Environment(\.openWindow) private var openWindow
-
-    var body: some View {
-        Text(verbatim: switcher.headline)
-        if !switcher.subline.isEmpty {
-            Text(verbatim: switcher.subline)
-        }
-
-        Divider()
-
-        ForEach(switchModes) { mode in
-            Button {
-                switcher.select(mode)
-            } label: {
-                Image(nsImage: modeIcon(mode.id))
-                Text(verbatim: "\(switcher.state.mode == mode.id ? "✓ " : "   ")\(mode.label)")
-            }
-            .disabled(switcher.busy)
-        }
-
-        Divider()
-
-        Menu("跳板 — \(relayChoices.first { $0.id == switcher.state.relayPolicy }?.label ?? "自動")") {
-            ForEach(relayChoices) { choice in
-                Button {
-                    switcher.selectRelay(choice)
-                } label: {
-                    Text(verbatim: "\(switcher.state.relayPolicy == choice.id ? "✓ " : "   ")\(choice.label) — \(choice.detail)")
-                }
-                .disabled(switcher.busy)
-            }
-        }
-
-        Button("路由與網域…") {
-            NSApp.activate(ignoringOtherApps: true)
-            openWindow(id: "relay-manager")
-        }
-        Button("重新檢查") { switcher.refresh() }
-
-        Divider()
-
-        Button("結束") { NSApplication.shared.terminate(nil) }
-            .keyboardShortcut("q")
-    }
-}
+// MARK: - App
 
 @main
 struct NetworkSwitcherApp: App {
-    @StateObject private var switcher = Switcher()
+    @State private var switcher = Switcher()
 
     var body: some Scene {
         MenuBarExtra {
-            MenuContent(switcher: switcher)
-                .onAppear { switcher.refresh() }
+            StatusPanel(switcher: switcher)
         } label: {
-            Image(nsImage: switcher.icon)
+            // 用 SF Symbol 而不是自製 PNG:系統會依選單列明暗自動處理,
+            // 而且符號本身就帶語意(盾牌的填充程度 = 保護到什麼程度)。
+            Image(systemName: switcher.iconName)
+                .accessibilityLabel("Network Switcher — \(switcher.headline)")
         }
-        .menuBarExtraStyle(.menu)
+        // .menu 只放得下純文字,排不出層級。狀態面板需要 .window。
+        .menuBarExtraStyle(.window)
 
-        // 選單裡塞不下清單編輯。這個視窗預設不開,LSUIElement 的 App
+        // 面板裡塞不下清單編輯。這個視窗預設不開,LSUIElement 的 App
         // 要先 activate 才會跑到前景 —— 否則按了看起來像沒反應。
         Window("跳板路由與網域", id: "relay-manager") {
             RelayManagerView()

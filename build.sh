@@ -13,7 +13,6 @@ echo "→ 產生圖示"
 swiftc -O Sources/IconGen/main.swift -o build/icongen
 build/icongen build
 iconutil -c icns build/AppIcon.iconset -o "$BUNDLE/Contents/Resources/AppIcon.icns"
-cp build/Resources/mode-*.png "$BUNDLE/Contents/Resources/"
 
 echo "→ 編譯特權助手"
 swiftc -O Sources/Helper/*.swift -o build/networkswitcher-helper
@@ -36,7 +35,7 @@ cat > "$BUNDLE/Contents/Info.plist" <<EOF
 	<key>CFBundlePackageType</key><string>APPL</string>
 	<key>CFBundleShortVersionString</key><string>1.0</string>
 	<key>CFBundleVersion</key><string>1</string>
-	<key>LSMinimumSystemVersion</key><string>13.0</string>
+	<key>LSMinimumSystemVersion</key><string>14.0</string>
 	<key>LSUIElement</key><true/>
 	<key>CFBundleIconFile</key><string>AppIcon</string>
 </dict>

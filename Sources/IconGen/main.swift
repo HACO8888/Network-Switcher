@@ -123,70 +123,6 @@ func renderAppIcon(_ size: Int) -> CGImage {
     return ctx.makeImage()!
 }
 
-// MARK: - 選單列圖示
-//
-// Template image:只有黑色與 alpha 有意義,系統會依選單列明暗自動反轉。
-// 兩個模式的輪廓明確不同,16px 也分得出來。
-
-enum Glyph: String, CaseIterable {
-    case outside, `default`
-}
-
-func renderMenuIcon(_ glyph: Glyph, size: Int) -> CGImage {
-    let s = CGFloat(size)
-    let ctx = makeContext(size)
-    let black = CGColor(red: 0, green: 0, blue: 0, alpha: 1)
-    ctx.setStrokeColor(black)
-    ctx.setFillColor(black)
-    ctx.setLineCap(.round)
-    ctx.setLineJoin(.round)
-    let w = s * 0.105
-    ctx.setLineWidth(w)
-
-    switch glyph {
-    case .outside:
-        // 地球:圓 + 赤道 + 一條經線。
-        let r = s * 0.34
-        let c = CGPoint(x: s / 2, y: s / 2)
-        ctx.strokeEllipse(in: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2))
-        ctx.move(to: CGPoint(x: c.x - r, y: c.y))
-        ctx.addLine(to: CGPoint(x: c.x + r, y: c.y))
-        ctx.strokePath()
-        ctx.saveGState()
-        ctx.translateBy(x: c.x, y: c.y)
-        ctx.scaleBy(x: 0.46, y: 1)
-        ctx.strokeEllipse(in: CGRect(x: -r, y: -r, width: r * 2, height: r * 2))
-        ctx.restoreGState()
-
-    case .default:
-        // 逆時針迴轉箭頭 — 回到系統原本的設定。
-        let r = s * 0.30
-        let c = CGPoint(x: s / 2, y: s / 2)
-        let start = CGFloat.pi * 0.42
-        let end = CGFloat.pi * 1.52
-        ctx.addArc(center: c, radius: r, startAngle: start, endAngle: end, clockwise: false)
-        ctx.strokePath()
-
-        // 箭頭放在弧的終點,朝著行進方向(切線)。
-        let tip = CGPoint(x: c.x + r * cos(end), y: c.y + r * sin(end))
-        let heading = end + .pi / 2          // 逆時針前進方向
-        let barb = s * 0.30
-        ctx.saveGState()
-        ctx.translateBy(x: tip.x, y: tip.y)
-        ctx.rotate(by: heading)
-        let head = CGMutablePath()
-        head.move(to: CGPoint(x: barb * 0.58, y: 0))
-        head.addLine(to: CGPoint(x: -barb * 0.30, y: barb * 0.50))
-        head.addLine(to: CGPoint(x: -barb * 0.30, y: -barb * 0.50))
-        head.closeSubpath()
-        ctx.addPath(head)
-        ctx.fillPath()
-        ctx.restoreGState()
-    }
-
-    return ctx.makeImage()!
-}
-
 // MARK: - 輸出
 
 for size in [16, 32, 64, 128, 256, 512, 1024] {
@@ -200,10 +136,5 @@ for size in [16, 32, 64, 128, 256, 512, 1024] {
     }
 }
 
-for glyph in Glyph.allCases {
-    write(renderMenuIcon(glyph, size: 18), to: "\(outputRoot)/Resources/mode-\(glyph.rawValue).png")
-    write(renderMenuIcon(glyph, size: 36), to: "\(outputRoot)/Resources/mode-\(glyph.rawValue)@2x.png")
-    write(renderMenuIcon(glyph, size: 54), to: "\(outputRoot)/Resources/mode-\(glyph.rawValue)@3x.png")
-}
 
 print("圖示已產生於 \(outputRoot)")
