@@ -3,3 +3,9 @@ build/
 *.xcodeproj
 DerivedData/
 build/
+
+# 部署專屬的值(自己的主機位址、網域)。從 config.example.sh 複製。
+config.sh
+
+# 機器專屬的筆記,含區網位址與裝置名稱 —— 不適合放進公開 repo。
+memory/

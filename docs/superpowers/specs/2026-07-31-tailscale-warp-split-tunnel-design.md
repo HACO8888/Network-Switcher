@@ -31,7 +31,7 @@ read tcp 192.168.1.101:63218->192.200.0.111:443: read: connection reset by peer
 
 ## 實測到的三件事(決定了設計範圍)
 
-**1. WARP 的 split tunnel 本機改不動。** 帳號是 Team(org `lazco`),
+**1. WARP 的 split tunnel 本機改不動。** 帳號是 Team(org `<your-org>`),
 `warp-cli tunnel host add` 回 `Error: Invalid account type`,`warp-cli settings`
 裡每一條 split tunnel 與 fallback domain 都標 `(network policy)`。
 所以那張表**必須在 Zero Trust 後台設**,選單列 App 按不到。
@@ -49,7 +49,7 @@ resolver #3   domain: tailnet-example.ts.net.            nameserver[0]: 100.100.
 用途是 WARP 接管 DNS 時別把 `ts.net` 送去 Cloudflare Gateway。
 
 **3. helper 不會被 WARP 弄壞。** WARP 連線期間觀察 90 秒,
-`/var/log/dnsswitcher-helper.log` 一行都沒寫,`NetworkService.resolve()`
+`/var/log/networkswitcher-helper.log` 一行都沒寫,`NetworkService.resolve()`
 照樣解出 `USB 10/100/1G/2.5G LAN`。README 記錄的 Surfshark 那個坑不會重演,
 不需要「WARP 上線就放手」的規則。
 
@@ -86,7 +86,7 @@ resolver #3   domain: tailnet-example.ts.net.            nameserver[0]: 100.100.
 
 `ts.net` → `100.100.100.100`
 
-## 範圍 B — DNS-Switcher(這個 repo)
+## 範圍 B — Network-Switcher(這個 repo)
 
 不新增模式。現有 `smart` 的語意就是「只有指定目的地走跳板」,缺的只有種子資料。
 
@@ -139,7 +139,7 @@ return items.isEmpty ? seed : items
 3. `dig +short <自己>.tailnet-example.ts.net` 解得到 `100.x.y.z`
 4. `Relay.routes()` 含 `192.200.0.0/24` 與 `199.165.136.0/24`
 5. helper 重啟後跳板自動回到 `smart`
-6. `/var/log/dnsswitcher-helper.log` 沒有「解不出網路服務」
+6. `/var/log/networkswitcher-helper.log` 沒有「解不出網路服務」
 
 `scripts/verify-split.sh` 把 1–4 跑成一份輸出,並逐條檢查 WARP 的排除清單。
 

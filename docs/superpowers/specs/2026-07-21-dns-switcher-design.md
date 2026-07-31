@@ -1,4 +1,4 @@
-# DNS Switcher 設計文件
+# Network Switcher 設計文件
 
 日期：2026-07-21
 

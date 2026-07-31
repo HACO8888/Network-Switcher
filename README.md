@@ -1,4 +1,4 @@
-# DNS Switcher
+# Network Switcher
 
 校網封鎖 DNS,這是繞過它的兩件東西:一台自架的加密解析器,和一個切換模式的 macOS 選單列 App。
 
@@ -30,39 +30,180 @@ TCP 連得上、DNS 也解得到,但 TLS Client Hello 一帶上已知 DoH 供應
 
 結論:**只有自架網域可靠**。連「牆外的世界」模式也得經由自己的伺服器中繼 —— 校內看到的永遠只有 `dns.example.com`,伺服器在牆外替你去問公開解析器。
 
-## 四個模式
+## 兩個模式
 
 | 模式 | DNS | 用途 |
 |---|---|---|
-| 🎓 校內解析器 | 192.0.2.1 / .2 | 解析校內限定資源 |
-| 🕳️ 挖地道 | 127.0.0.1 → `dns.example.com` | 自架加密 DNS |
-| 🛰️ 牆外的世界 | 127.0.0.2 → `dns.example.com/world-query` | 中繼到 Cloudflare,不經本機過濾 |
+| 🛰️ 牆外的世界 | 127.0.0.2 → `dns.example.com/world-query` | 中繼到公開解析器,不經本機過濾 |
 | 🔄 原始狀態 | DHCP | 還原 |
+
+原本還有「校內解析器」(192.0.13.x)與「挖地道」(127.0.0.1 → AdGuard 過濾)兩個模式,已經移除 —— 沒在用的模式意味著一支沒人指向的常駐轉發器,和選單上兩格永遠不會被按的東西。`install.sh` 會順手卸掉舊的 `doh-haco` daemon,helper 啟動時也會把記著的舊模式改記成「原始狀態」。
 
 ## 跳板
 
-校網的封鎖不只針對 DNS —— Tailscale 的控制平面也被擋。但 **22 埠沒擋**,所以用 `sshuttle` 透過自己的伺服器透明重導,兩層封鎖都繞得過。
+封鎖不只針對 DNS —— Tailscale 的控制平面與 DERP 也被擋。但 **22 埠沒擋**,所以用 `sshuttle` 透過自己的伺服器透明重導,兩層封鎖都繞得過。
 
-| 模式 | 行為 |
+| 設定 | 行為 |
 |---|---|
+| **自動**(預設) | 偵測這個網路擋不擋 Tailscale,擋就開智慧、不擋就關掉 |
 | 關閉 | 全部直連 |
-| **智慧**(預設) | 只有路由表上的目的地走跳板,其餘直連 |
+| 智慧 | 只有路由表上的目的地走跳板,其餘直連 |
 | 全部 | 所有 TCP 走跳板 |
 
-路由表三個來源:種子清單、你手動加的、探測器自動學到的。選單「加入被擋的網域…」會先測直連,確認被擋才把該網域的位址加進路由。
+路由表三個來源:種子清單、DERP 節點(跟 `tailscale debug derp-map` 要)、探測器自動學到的。選單的「路由與網域…」開一個視窗管理這些 —— 內建與 DERP 標成不可刪,因為它們由程式維護,刪了下一輪就會被加回來。**讓人按一個註定失效的刪除鈕比不給他按更糟**:東西消失了、過一分鐘又出現,而畫面上沒有任何東西解釋為什麼。
+
+### 跳板會自己死,所以要有人看著
+
+sshuttle 的 SSH 一斷它就結束 —— 換網路、睡醒、伺服器打個嗝都會。而 `status()` 回報的模式是從行程算出來的:
+
+```swift
+"relayMode": active ? current.rawValue : RelayMode.off.rawValue,
+```
+
+所以行程沒了的時候,選單顯示的是「關閉」,看起來像設定自己跑掉。實際上 `relay-mode.txt` 還寫著 `smart`,只是沒人把它重新開起來 —— `restoreSavedMode()` 只在 helper 啟動時跑一次。
+
+現在每分鐘的自檢會補開:`auto` 由偵測邏輯自己發現狀態不符,手動釘死的模式由 `Relay.supervise()` 顧。
+
+### 自動判斷怎麼運作
+
+不是綁 SSID —— 校網跟家用線路都會擋,但兩者的 SSID 與閘道完全不同,綁清單等於每換一個環境就要手動加一筆,而且學校哪天解除封鎖也不會自己關掉。
+
+偵測方式是對 `controlplane.tailscale.com` 發一次請求,同時對 `cloudflare.com` 發一次當對照組。**對照組也失敗就是根本沒網路,不是被擋** —— 這兩件事分不開的話,拔掉網路線就會被誤判成「這個網路會擋」而把跳板打開。
+
+判斷結果會連同閘道 MAC 記進 `relay-networks.txt`,下次連到同一個網路直接套用,不必再等偵測。記錄有時間戳,**超過一天會重測**:沒有這條的話清單就是不可推翻的,被記成「會擋」的網路永遠不會再被檢查。
+
+偵測只在跳板**關閉**時做。開著的時候控制平面本來就走跳板,一定測得通 —— 那量到的是跳板活著,不是網路沒擋。而為了測而每分鐘停一次跳板,等於每分鐘把所有經跳板的連線砍斷一次。
+
+**探測要綁實體介面,對照組不能綁。** 兩個檢查問的是不同的問題:
+
+| 檢查 | 問題 | 走哪條路 |
+|---|---|---|
+| 對照組 `cloudflare.com` | 這台有沒有網路 | 預設路由(經 WARP 或直連都算) |
+| 探測 `controlplane.tailscale.com` | **tailscaled 那條路**被擋了嗎 | 綁實體介面 |
+
+`tailscaled` 會刻意繞過其他 VPN 隧道直接走實體介面,而 `curl` 預設走預設路由 —— WARP 連著的時候那是 utun。用預設路由去量,在「WARP 通、實體被擋」的環境會量到「沒被擋」,於是把跳板關掉,而 tailscaled 走的那條路其實還是死的。實測就是這樣:WARP 一上線,自動判斷關掉跳板,Tailscale 隨即從 `Running` 掉成 `Stopped`。
+
+反過來,對照組**也**綁實體介面則會全面失效:WARP 連線時會擋掉實體介面上不在排除清單裡的流量,對照組必定失敗,自動判斷永遠停在「沒有網路」而什麼都不做。
+
+### 不要把 WARP 的解析器導進跳板
+
+症狀是 WARP 一直連不上,狀態列在 `Connecting` 與 `Unable — Connectivity check failed due to DNS Lookup Failed` 之間跳。
+
+原因:WARP 的 DoH 解析器就是 `cloudflare-dns.com`。而如果你曾經把它加進監看清單,探測器會學到它的 A 記錄(`104.16.248.249`、`104.16.249.249`)並寫進路由 —— 於是 **WARP 的 DNS 查詢被導進 SSH 隧道**,連線檢查就過不了。
+
+```sh
+# 從選單「路由與網域…」刪掉,或
+printf 'route-del 104.16.248.249/32\n' | nc -U /var/run/tw.haco.networkswitcher.sock
+printf 'watch-del cloudflare-dns.com\n'  | nc -U /var/run/tw.haco.networkswitcher.sock
+```
+
+清掉之後 WARP 十秒內就連上。**監看清單不要放 WARP 自己要用的東西。**
+
+### pf anchor 會累積
+
+`stop()` 只清 anchor 裡的規則、不移除 anchor 本身,所以每次換重導埠就多一個:
+
+```
+$ sudo pfctl -s Anchors
+  com.apple
+  com.cloudflare.warp_svc
+  sshuttle-12297 / -12298 / -12299 / -12300     ← 只有一個 sshuttle 在跑
+```
+
+空的 anchor 無害,但跟 WARP 的 anchor 疊在一起時實測會讓某些網段的重導失靈 —— 症狀是跳板明明在跑、路由表上也有,某個目的地卻照樣走直連被擋。重建整份 pf 就會好:
+
+```sh
+sudo pfctl -F all && sudo pfctl -f /etc/pf.conf
+printf 'relay smart\n' | nc -U /var/run/tw.haco.networkswitcher.sock
+```
 
 ### Tailscale
 
-只導 `192.200.0.0/24`(控制平面)就夠 —— **校網沒擋 Tailscale 的資料平面**,`netcheck` 回報 `UDP: true`、DERP 延遲量得到。所以登入走跳板,實際流量走原生直連,效能不打折。
+控制平面在 `192.200.0.0/24`、logging 在 `199.165.136.0/24`,兩段都是種子路由。而且被擋的**不只校網**,家用線路上一樣:
+
+```
+$ tailscale up
+read tcp 192.168.1.101:63218->192.200.0.111:443: read: connection reset by peer
+```
+
+開了跳板同一台機器立刻 `Running`。所以這兩段是常態需要的種子,不是校內限定。
+
+**但登入成功不等於能用。** 只導控制平面的話,Tailscale 會卡在這裡:
+
+```
+Relay Server Unavailable — code: no-derp-connection, DERP Region: Hong Kong
+```
+
+DERP 是資料平面的中繼,走 TCP 443 連 `derpNN?.tailscale.com` —— 同樣被切。而且**擋的是名字不是位址**,同一個 IP 換個 SNI 就連得到:
+
+```
+SNI=derp20c.tailscale.com  → 握手中途被切斷
+SNI=example.com            → 走到伺服器才回 TLS alert 80(憑證不符)= 連線活著
+```
+
+香港與東京都一樣,不是單一節點的問題。這些節點散在 28 個區域、47 個不相鄰的 `/24`,沒辦法用一兩條種子涵蓋,所以直接跟 `tailscale debug derp-map` 要 —— 88 個節點全部收進路由,不是只收「目前用到的區域」:peer 換國家就會換 region,只收現在用到的會在對方移動時安靜失效,症狀是某一台突然連不上而其他台都好。
+
+有先後關係:derp-map 要跟控制平面拿,而控制平面得先通。所以是「種子讓控制平面通 → 跳板起來之後才補得到 DERP」,不是一次到位。
+
+至於 UDP,`netcheck` 回報 `UDP: true`,peer 之間打得出直連(實測 `via 203.0.113.11:41641 in 6ms`),所以 DERP 只在握手階段吃重,不會拖慢實際流量。
 
 ```
 $ tailscale status
 100.64.0.11    my-macbook
-100.64.0.12     apps-site2
+100.64.0.44     apps-site2
 ...
 ```
 
-### 兩個踩過的雷
+### 跟 Cloudflare WARP 共存
+
+WARP 當預設出口、Tailscale 控制平面與指定目的地走自家跳板,兩件事要對齊才成立。
+
+跳板這邊只導清單上的目的地,其餘直連,所以本來就不會跟 WARP 搶流量。要動的是 WARP 那邊 —— 而且**動不了本機**:這台是 Team 帳號(`warp-cli tunnel host add` 回 `Invalid account type`),`warp-cli settings` 裡每條 split tunnel 都標 `(network policy)`。只能在 Zero Trust 後台的 Device settings 設。
+
+**Split Tunnels → Exclude(IP)**
+
+| 位址 | 說明 |
+|---|---|
+| `100.64.0.0/10` | Tailscale CGNAT — 預設清單已經有 |
+| `fd7a:115c:a1e0::/48` | Tailscale IPv6 ULA |
+| `192.200.0.0/24` | 控制平面 IPv4 |
+| `2606:B740:49::/48` | 控制平面 IPv6 |
+| `199.165.136.0/24` | logging IPv4 |
+| `2606:B740:1::/48` | logging IPv6 |
+| `203.0.113.10/32` | **自家跳板主機** |
+
+**Exclude(網域)**:`controlplane` · `login` · `log` · `api` `.tailscale.com`
+
+**Local Domain Fallback**:`ts.net` → `100.100.100.100`
+
+三個容易踩的地方:
+
+- 預設清單裡有 `192.0.0.0/24`,那**不是** `192.200.0.0/24`。看漏會以為控制平面已經排除了。
+- `203.0.113.10/32` 不在 Tailscale 官方文件的表上,但必須加。不排除的話 sshuttle 的 SSH 會包在 WARP 裡面,變成隧道套隧道 —— 自家跳板的意義就是不依賴 WARP,結果反而綁死在一起。
+- `ts.net` 那條**只設在 WARP 側**。本機不用碰 `/etc/resolver`,Tailscale 起來就自己接管了:
+
+```
+resolver #1  search domain[0]: tailnet-example.ts.net  nameserver[0]: 100.100.100.100  if_index: 34 (utun11)
+resolver #3  domain: tailnet-example.ts.net.           nameserver[0]: 100.100.100.100
+```
+
+自己寫一份 `/etc/resolver/ts.net` 只會跟它打架。
+
+設定完用 `scripts/verify-split.sh` 對一次分流。
+
+### 三個踩過的雷
+
+**「全部」模式不能真的送 `0/0`** —— sshuttle 不會自動排除私有網段,結果連 `100.64.0.0/10`(Tailscale 的 CGNAT 段)和區網都被導進隧道。跳板主機在公網上,根本連不到這些位址。
+
+症狀極難認:sshuttle 是本機 proxy,TCP **立刻**握手成功,要送資料時才發現對端不可達 —— 看起來是「連上了但卡住」而不是「連不上」,錯誤訊息從 `dial tcp i/o timeout` 變成 `TLS handshake timeout`。實測:
+
+```
+100.64.0.44 (tailnet peer)  connect=0.0018s → 0 bytes, timeout
+192.168.1.1 (區網閘道)       connect=0.0014s → 0 bytes, timeout
+ping 100.64.0.44            正常 (sshuttle 不碰 ICMP)
+```
+
+修法是 `all` 模式額外帶 `-x` 排除 loopback / RFC1918 / CGNAT / link-local / multicast / broadcast(見 `Relay.bypassSubnets`)。Tailscale 控制平面在 `192.200.0.0/24` —— 那是**公網**,不是 `192.168/16`,所以排除私有網段不影響登入。
 
 **`pkill -f sshuttle` 會誤殺無關行程** —— 任何命令列剛好含這個字的行程都會中招(終端機裡提到它的指令直接被砍)。改成只收 pidfile 上的 pid。
 
@@ -70,29 +211,65 @@ $ tailscale status
 
 ## 安裝
 
+### 1. 準備跳板主機
+
+跳板是唯一你得自己準備的東西 —— 一台**待在會擋你的那個網路之外**的機器。
+需求低到反直覺:**SSH + python3**,1 vCPU / 512 MB 就夠,不必安裝 sshuttle、
+不必開任何額外的埠(只用 22)。
+
+開好機器之後一行設定完:
+
 ```sh
+ssh root@你的主機IP 'bash -s' < server/setup-relay.sh "$(cat ~/.ssh/id_ed25519.pub)"
+```
+
+**位置比規格重要得多** —— 走跳板的流量都要繞經這台,延遲直接加在每一條連線上。
+
+<a href="https://cloud.lazco.tw">
+  <img src="https://cdn.lazco.tw/brand/logotype-dark.png" alt="Lazco Cloud" width="200">
+</a>
+
+台灣的使用者推薦 **[Lazco Cloud](https://cloud.lazco.tw)** —— 在地節點、延遲低、開通快,
+最小的方案就足以當跳板。任何能 SSH 的 Linux 主機都可以用,推薦它只是因為「近」這件事最實際。
+
+細節見 [docs/relay-host-setup.md](docs/relay-host-setup.md)。
+
+### 2. 填設定
+
+```sh
+cp config.example.sh config.sh
+$EDITOR config.sh          # 跳板主機、你的 DoH 網域與 IP
+```
+
+`config.sh` 不進版控 —— 裡面是你自己的主機位址。
+
+### 3. 裝
+
+```sh
+brew install sshuttle      # 跳板功能需要
 ./build.sh
 sudo ./install.sh
 ```
 
-DNS 部分不需要任何第三方套件(轉發器是這個專案自己的 Swift 程式)。**跳板功能需要 `brew install sshuttle`。**
+DNS 部分不需要任何第三方套件,轉發器是這個專案自己的 Swift 程式。
 
-移除:`sudo ./uninstall.sh`
+打包成 dmg:`./package.sh`
+
+移除:`sudo ./uninstall.sh`(舊版 `DNS Switcher` 的殘留也會一併清掉)
 
 ## 架構
 
 ```
 選單列 App(一般權限)
-      │ unix socket /var/run/tw.haco.dnsswitcher.sock (0660, group admin)
+      │ unix socket /var/run/tw.haco.networkswitcher.sock (0660, group admin)
       ▼
 helper daemon(root)
       │ networksetup -setdnsservers
       ▼
-系統 DNS ──▶ 127.0.0.1  forwarder ──DoH 443──▶ dns.example.com/dns-query   (AdGuard,含過濾)
-         └─▶ 127.0.0.2  forwarder ──DoH 443──▶ dns.example.com/world-query (Caddy 中繼→Cloudflare)
+系統 DNS ──▶ 127.0.0.2  forwarder ──DoH 443──▶ dns.example.com/world-query (Caddy 中繼→Cloudflare)
 ```
 
-兩個轉發器都常駐,切換只是改 `networksetup` 指向哪個位址 —— 不需要重啟或重設定任何服務。
+轉發器常駐,切換只是改 `networksetup` 指向哪個位址 —— 不需要重啟或重設定任何服務。
 
 ### 為什麼不用 SMAppService
 
@@ -110,11 +287,69 @@ DoH 本質是把原始 DNS 封包 POST 出去再收回來 —— 不需要解析
 
 轉發器啟動時系統 DNS 已經指向它自己,要解析上游主機名就會死鎖。`install.sh` 在 `/etc/hosts` 釘死 `dns.example.com` 的 IP 打斷循環。**伺服器換 IP 時要一起改這裡。**
 
-兩個模式都只連 `dns.example.com`,所以只需要釘這一筆。
+現在只剩「牆外的世界」用得到上游,所以只需要釘這一筆。
+
+### 判斷「現在走哪個網路」
+
+整支程式最容易壞的一步。原本只有一條路:解析 `networksetup -listnetworkserviceorder`
+的文字輸出,拿 `Device: enN)` 反查服務名。它有兩個硬傷:
+
+```
+(7) Wi-Fi
+(Hardware Port: Wi-Fi, Device: en0)        ← 比對得到
+(11) Surfshark. WireGuard
+(Hardware Port: com.surfshark…, Device: )  ← VPN 的 Device 是空的,永遠比對不到
+```
+
+只要預設路由走 utun,這個比對必定落空,回傳 nil,選單列就卡在問號。
+而且整條路徑沒有任何 log —— 壞掉時只看得到一句「找不到目前使用中的網路服務」。
+
+現在改成三層,任一層解得出來就算數,而且每層都寫進 log:
+
+| 層 | 方法 | 為什麼需要 |
+|---|---|---|
+| 1 | `SCDynamicStore` 讀 `State:/Network/Global/IPv4` 的 `PrimaryService` | 系統自己的判斷,對 VPN / utun 一律有效,不解析文字 |
+| 2 | `SCPreferences` 列舉服務,用主要介面的 BSD 名反查 | 動態值讀不到時改讀設定檔 |
+| 3 | `networksetup` 文字解析 | 前兩層若因權限或時序失效,這條仍可能通 |
+
+### 壞掉時會自己修
+
+這支 daemon 曾經整整壞了十五小時沒被發現:解析一直失敗,但行程活得好好的,
+所以 `KeepAlive` 不會重拉它,而選單列沒開的時候也沒人會呼叫它。
+
+現在有兩道防線:
+
+- **每分鐘自檢**,不依賴 App 有沒有開著。
+- **有網路卻連續五次解不出服務就主動退出**,讓 launchd 用乾淨的環境重啟。
+
+「有沒有網路」用 `getifaddrs` 判斷,不用 `route` —— 執行環境壞掉時子行程也會一起失敗,
+那會讓程式誤以為「本來就沒網路」而不觸發自癒,正好是原本沉默壞掉的樣子。
+
+### 模式會跟著網路走
+
+設定只寫在「當下的主要服務」上,換網路就會靜默失效:在有線網路選了「牆外的世界」,
+隔天改用手機熱點 —— 設定還留在有線那個服務上,Wi-Fi 這邊什麼都沒有,
+DNS 悄悄變回 DHCP 給的明文解析器,而圖示照樣顯示牆外。
+
+所以模式會記在 `/Library/Application Support/Network Switcher/dns-mode.txt`,
+主要服務一改變就自動套到新的服務上,舊服務上的殘留一併清掉。
+
+**套用前一定先確認解析器真的會回答**,兩種情況都靠它擋下來:
+
+- 轉發器還在暖機(第一次查詢要先建 TLS 連線,實測超過兩秒)
+
+### 出問題時看哪裡
+
+```sh
+tail -f /var/log/networkswitcher-helper.log
+```
+
+選單列出現**驚嘆號**代表助手連不上或解不出網路服務;**問號**只代表目前的 DNS
+不是這兩個模式之一(例如你自己在系統設定裡填了別的)。這兩件事以前都是問號,分不出來。
 
 ### 開機自動啟動
 
-四個 LaunchDaemon 都是 `RunAtLoad`,開機就起來。App 本身由 `/Library/LaunchAgents/tw.haco.dnsswitcher.app.plist` 在登入時啟動 —— 沒設 `KeepAlive`,選單裡的「結束」才能真的結束。
+四個 LaunchDaemon 都是 `RunAtLoad`,開機就起來。App 本身由 `/Library/LaunchAgents/tw.haco.networkswitcher.app.plist` 在登入時啟動 —— 沒設 `KeepAlive`,選單裡的「結束」才能真的結束。
 
 ## 伺服器端
 
