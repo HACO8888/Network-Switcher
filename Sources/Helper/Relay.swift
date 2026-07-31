@@ -87,6 +87,11 @@ enum Relay {
     // 這些節點散在 28 個區域、47 個不相鄰的 /24,沒辦法用一兩條種子涵蓋。
     // 所以直接跟 tailscale 要它自己的 derp-map。
 
+    static var sshuttlePath: String? {
+        ["/opt/homebrew/bin/sshuttle", "/usr/local/bin/sshuttle"]
+            .first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
     static var tailscalePath: String? {
         ["/usr/local/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"]
             .first { FileManager.default.isExecutableFile(atPath: $0) }
@@ -289,11 +294,28 @@ enum Relay {
     /// 用可重入鎖 —— RelayAuto 會在持有它的狀態下呼叫 start()/stop()。
     static let processGate = NSRecursiveLock()
 
+    /// sshuttle 的特權子行程。主行程收掉之後它會活下來,而 pf 規則是它寫的 ——
+    /// 留著就是一個沒人管、卻還在重導流量的行程。
+    ///
+    /// 比對條件同時要求 sshuttle 的執行檔路徑與 `--firewall`,不是只認 "sshuttle"
+    /// 這個字:任何命令列剛好提到它的無關行程都會被誤殺(終端機裡打過的指令、
+    /// 這支程式自己的 log 檢視器都中招過)。
+    private static func firewallChildren() -> [Int32] {
+        guard let sshuttle = sshuttlePath else { return [] }
+        return run("/bin/ps", ["-ax", "-o", "pid=,command="]).out
+            .split(separator: "\n")
+            .filter { $0.contains(sshuttle) && $0.contains("--firewall") }
+            .compactMap { Int32($0.trimmingCharacters(in: .whitespaces)
+                .split(separator: " ").first ?? "") }
+    }
+
     static func stop() {
         processGate.lock()
         defer { processGate.unlock() }
         if let pid = runningPID { terminate(pid) }
         try? FileManager.default.removeItem(atPath: pidPath)
+        for pid in firewallChildren() { terminate(pid) }
+        writeList(modePath, [RelayMode.off.rawValue])
 
         // 硬砍或當掉時 anchor 會留下,繼續重導到一個沒人接的埠 —— 看起來像
         // 「關掉了但行為還在」。所以依 anchor 反查真正佔用重導埠的行程收乾淨。
@@ -325,8 +347,7 @@ enum Relay {
         let subnets = target == .all ? ["0/0"] : routes()
         guard !subnets.isEmpty else { return "路由表是空的,沒有東西需要跳板" }
 
-        guard let sshuttle = ["/opt/homebrew/bin/sshuttle", "/usr/local/bin/sshuttle"]
-            .first(where: { FileManager.default.isExecutableFile(atPath: $0) })
+        guard let sshuttle = sshuttlePath
         else { return "找不到 sshuttle,請先執行 brew install sshuttle" }
 
         var sshCommand = "ssh -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=20"
@@ -349,7 +370,16 @@ enum Relay {
         // 判定失敗 —— 而 sshuttle 其實正常起來了,於是狀態變成「回報開不起來,
         // 但背景真的有一個在跑」,下一輪還會再開一個。
         for _ in 0..<60 {
-            if runningPID != nil { return nil }
+            if runningPID != nil {
+                // 起來了就把實際模式寫進狀態檔。
+                //
+                // 少了這行,自動判斷開的跳板不會被記錄 —— 因為只有 set() 會寫,
+                // 而 RelayAuto 走的是 start()。症狀是 status() 回報
+                // `mode: off` 但 `running: true`,介面顯示「全部直連」
+                // 而跳板其實開著,兩邊各說各話。
+                writeList(modePath, [target.rawValue])
+                return nil
+            }
             usleep(250_000)
         }
         return "sshuttle 沒有起來:\(result.out.trimmingCharacters(in: .whitespacesAndNewlines))"
