@@ -227,7 +227,9 @@ func serve() {
     while true {
         let client = accept(fd, nil, nil)
         if client < 0 { continue }
-        var buf = [UInt8](repeating: 0, count: 256)
+        // config-set 的酬載含 URL 與主機位址,256 會被截斷 ——
+        // 截斷之後指令仍然「格式正確」,只是值少了一截,錯得很安靜。
+        var buf = [UInt8](repeating: 0, count: 4096)
         let n = read(client, &buf, buf.count)
         let line = n > 0
             ? String(decoding: buf[0..<n], as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -247,6 +249,10 @@ func serve() {
             } else {
                 reply(client, ["ok": false, "error": "不認識的跳板設定"])
             }
+        case "config":
+            reply(client, Upstream.status())
+        case "config-set" where parts.count == 2:
+            reply(client, Upstream.apply(parts[1]))
         case "relay-list":
             reply(client, Relay.classified())
         case "route-add" where parts.count == 2:
@@ -275,6 +281,10 @@ Log.write("──── helper 啟動 ────")
 // 升級路徑:記著的模式若是已經被移除的那兩個,先改記成 default,
 // 否則 saved() 回 nil,模式跟隨會安靜地整段失效。
 DNSMode.migrateRemovedMode()
+
+// /etc/hosts 的釘選改由 helper 維護(它本來就是 root)。開機對一次:
+// 使用者可能在別的地方改過,或升級後區塊還掛著舊名稱。
+Upstream.reconcile()
 
 // 換網路、插拔網路線、VPN 上下線都會觸發。稍等一下再動,
 // 讓 DHCP 跑完、介面拿到位址,免得套用到一個還沒準備好的服務上。

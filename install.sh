@@ -171,6 +171,19 @@ host=$RELAY_HOST
 key=$KEY
 EOF
 chmod 600 "$STATE/relay.conf"
+
+# helper 自己也讀一份完整設定(跳板 + DoH + 釘選用的 IP)。
+# 目標是讓 helper 能維護 /etc/hosts 與 relay.conf,install.sh 從必要條件
+# 退成「第一次的種子」—— 之後從 App 改設定就不必再開終端機。
+cat > "$STATE/upstream.conf" <<EOF
+# 由 install.sh 依 config.sh 產生。之後從 App 改設定會整份覆蓋。
+relayHost=$RELAY_HOST
+relayKey=$KEY
+dohURL=$DOH_URL
+dohHost=$DOH_HOST
+dohIP=$DOH_IP
+EOF
+chmod 600 "$STATE/upstream.conf"
 if [ -r "$KEY" ]; then echo "  ✓ 金鑰 $KEY"; else echo "  ⚠ 找不到 $KEY,跳板會連不上"; fi
 if command -v sshuttle >/dev/null; then
 	echo "  ✓ sshuttle $(sshuttle --version 2>/dev/null)"
