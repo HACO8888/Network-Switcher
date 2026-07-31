@@ -328,6 +328,15 @@ Thread.detachNewThread {
 // 那個孤兒的 pf 規則還在重導流量,於是自動判斷會量到「這個網路沒有擋」
 // (因為探測封包被孤兒導走了),把跳板關掉 —— 介面顯示「全部直連」,
 // 實際上有一個沒人管的行程在導你的流量。這是實際踩到的,不是假想。
-Relay.stop()
-Relay.restoreSavedMode()
+// 啟動工作丟背景,socket 立刻 bind。
+//
+// 順序寫反的代價是使用者直接看得到的:restoreSavedMode 在 auto 政策下會跑完整
+// 偵測(兩次 curl 各上限 8 秒),必要時再啟動 sshuttle(等 pidfile 最多 15 秒)。
+// serve() 排在它後面的話,這整段期間 socket 根本還沒建立 —— 選單列顯示
+// 「助手連不上」、驗證腳本報「助手沒有回應」,而 helper 其實好好的,
+// 只是還沒輪到它 bind。實測從啟動到 socket 出現差了 8 秒。
+DispatchQueue.global().async {
+    Relay.stop()
+    Relay.restoreSavedMode()
+}
 serve()
