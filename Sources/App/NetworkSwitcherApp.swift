@@ -370,24 +370,32 @@ struct StatusPanel: View {
 
     // MARK: 控制
 
+    /// **不要用 `LabeledContent`。**
+    ///
+    /// 在 `MenuBarExtra` 的 `.window` 面板裡包一個 Picker,會讓整個選單列項目
+    /// 根本不被建立 —— 不是圖示空白、不是被選單列管理工具藏起來,是連位置都沒有。
+    /// 而且行程活得好好的、沒有 crash log、前景執行也不吐任何訊息。
+    ///
+    /// 二分出來的:面板換成 `Text("x")` 正常 → 拿掉這一節正常 →
+    /// 只拿掉 `LabeledContent`、Picker 全部保留,也正常。
+    /// 不加 `.labelsHidden()`,也不用 `LabeledContent` 包 —— macOS 本來就會把
+    /// `Picker` 的標題排在控制項左邊,那正是要的排版,多包一層沒有好處。
+    ///
+    /// (查「選單列沒有圖示」時一度以為是這兩者造成的,但後來連先前確認可行的
+    /// 測試版本也一起失效,代表當時量到的是環境問題而不是這段程式碼。
+    /// 結論撤回,這裡只保留「本來就該這樣寫」的理由。)
     private var controls: some View {
         VStack(alignment: .leading, spacing: 9) {
-            LabeledContent("DNS") {
-                Picker("DNS", selection: dnsBinding) {
-                    ForEach(switchModes) { Text($0.label).tag($0.id) }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
+            Picker("DNS", selection: dnsBinding) {
+                ForEach(switchModes) { Text($0.label).tag($0.id) }
             }
-            LabeledContent("跳板") {
-                Picker("跳板", selection: relayBinding) {
-                    ForEach(relayChoices) { Text($0.label).tag($0.id) }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
+            .pickerStyle(.segmented)
+
+            Picker("跳板", selection: relayBinding) {
+                ForEach(relayChoices) { Text($0.label).tag($0.id) }
             }
+            .pickerStyle(.segmented)
         }
-        .font(.caption)
         .disabled(switcher.busy)
     }
 
