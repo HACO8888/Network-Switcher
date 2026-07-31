@@ -12,27 +12,161 @@
 
 import Foundation
 
+/// 跳板實際在做什麼。
 enum RelayMode: String, CaseIterable {
     case off, smart, all
 }
 
+/// 使用者要的是什麼。`auto` 不是一種模式,是「由 helper 判斷該用 off 還是 smart」。
+///
+/// 兩層分開才講得清楚:選單要顯示「自動(目前智慧)」,而不是把
+/// 使用者的選擇跟當下的結果混成同一個值 —— 混在一起的話,
+/// 自動判斷把跳板關掉時,看起來就像使用者自己關的。
+enum RelayPolicy: String, CaseIterable {
+    case auto, off, smart, all
+
+    /// 非 auto 的政策直接對應到一個模式。
+    var fixedMode: RelayMode? { RelayMode(rawValue: rawValue) }
+}
+
 enum Relay {
-    static let stateDir = "/Library/Application Support/DNS Switcher"
+    static let stateDir = "/Library/Application Support/Network Switcher"
     static let routesPath = "\(stateDir)/relay-routes.txt"
     static let watchPath = "\(stateDir)/relay-watch.txt"
     static let modePath = "\(stateDir)/relay-mode.txt"
+    static let policyPath = "\(stateDir)/relay-policy.txt"
+    static let networksPath = "\(stateDir)/relay-networks.txt"
     static let configPath = "\(stateDir)/relay.conf"
-    static let pidPath = "/var/run/dnsswitcher-sshuttle.pid"
-    static let logPath = "/var/log/dnsswitcher-relay.log"
+    static let pidPath = "/var/run/networkswitcher-sshuttle.pid"
+    static let logPath = "/var/log/networkswitcher-relay.log"
 
     /// 已知被擋的範圍。Tailscale 控制平面固定在這一段,
     /// 只要導這一段,登入就會成功 — 資料平面走原生 UDP,校網沒擋。
-    static let seedRoutes = ["192.200.0.0/24"]
+    ///
+    /// 被擋的不只校網:家用線路(192.168.1.x)一樣會 reset,
+    /// `read tcp ...->192.200.0.111:443: read: connection reset by peer`。
+    /// 開了跳板同一台機器立刻登入成功,所以這兩段是常態需要,不是校內限定。
+    ///
+    /// 199.165.136.0/24 是 Tailscale 的 logging 端點(log.tailscale.com
+    /// 解到 199.165.136.100)。它擋住不會讓登入失敗,但客戶端會一直重試。
+    static let seedRoutes = ["192.200.0.0/24", "199.165.136.0/24"]
     static let seedWatch = [
         "controlplane.tailscale.com",
         "login.tailscale.com",
         "api.tailscale.com",
+        "log.tailscale.com",
     ]
+
+    /// `all` 模式送 0/0 給 sshuttle,這些網段必須排除。
+    ///
+    /// 跳板主機在公網上,連不到你的區網或 tailnet。全導進去的症狀很難認:
+    /// sshuttle 是本機 proxy,TCP 會**立刻**握手成功,要送資料時才發現對端
+    /// 不可達 —— 看起來就是「連上了但卡住」,而不是「連不上」。
+    ///
+    /// 100.64/10 是 Tailscale 的 CGNAT 段,不排除的話 tailnet 內部通訊全斷。
+    /// 注意 Tailscale 控制平面在 192.200.0.0/24(公網,不是 192.168/16),
+    /// 所以排除私有網段不影響登入 —— 它照樣走跳板。
+    static let bypassSubnets = [
+        "127.0.0.0/8",          // loopback
+        "10.0.0.0/8",           // RFC1918
+        "172.16.0.0/12",        // RFC1918
+        "192.168.0.0/16",       // RFC1918
+        "100.64.0.0/10",        // CGNAT — Tailscale 就住這裡
+        "169.254.0.0/16",       // link-local
+        "224.0.0.0/4",          // multicast
+        "255.255.255.255/32",   // broadcast
+    ]
+
+    // MARK: - DERP
+    //
+    // 控制平面通了不代表 Tailscale 能用。資料平面的中繼(DERP)走 TCP 443
+    // 連 derpNN?.tailscale.com,同樣被 SNI 過濾切斷 —— 實測香港與東京都是
+    // `read: connection reset by peer`,而同一個 IP 換成別的 SNI 就連得到,
+    // 所以擋的是名字不是位址。
+    //
+    // 這些節點散在 28 個區域、47 個不相鄰的 /24,沒辦法用一兩條種子涵蓋。
+    // 所以直接跟 tailscale 要它自己的 derp-map。
+
+    static var tailscalePath: String? {
+        ["/usr/local/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"]
+            .first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    /// derp-map 上所有節點的 IPv4,轉成 /32。
+    ///
+    /// 收全部而不是只收「目前用到的區域」:peer 換國家就會換 region,
+    /// 只收現在用到的會在對方移動時安靜失效 —— 症狀是某一台突然連不上,
+    /// 而其他台都好,最難查的那種。88 條 /32 對 pf 來說微不足道。
+    static func derpRoutes() -> [String] {
+        guard let ts = tailscalePath else { return [] }
+        let result = run(ts, ["debug", "derp-map"])
+        guard result.status == 0,
+              let data = result.out.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let regions = root["Regions"] as? [String: Any]
+        else { return [] }
+
+        var found: Set<String> = []
+        for (_, value) in regions {
+            guard let region = value as? [String: Any],
+                  let nodes = region["Nodes"] as? [[String: Any]] else { continue }
+            for node in nodes {
+                guard let ip = node["IPv4"] as? String,
+                      ip.range(of: #"^\d+\.\d+\.\d+\.\d+$"#, options: .regularExpression) != nil
+                else { continue }
+                found.insert("\(ip)/32")
+            }
+        }
+        return found.sorted()
+    }
+
+    /// Tailscale 現在好不好 — 選單靠這個顯示,不必使用者自己去開 Tailscale 看。
+    ///
+    /// `Health` 是 Tailscale 自己的健康警告清單。控制平面或 DERP 被擋時
+    /// 這裡會有東西,而 BackendState 仍然是 Running —— 兩個都要看。
+    ///
+    /// 有快取。選單每十秒問一次 status,而 status 是在單執行緒的 socket 迴圈裡
+    /// 處理的 —— 每次都真的去跑一次 `tailscale status --json`,等於把整支 helper
+    /// 的回應能力押在一個外部指令的反應速度上。標籤慢三十秒沒有人會發現。
+    private nonisolated(unsafe) static var tailscaleCache: (value: (state: String, warnings: Int), at: Date)?
+
+    static func tailscaleState() -> (state: String, warnings: Int) {
+        if let cached = tailscaleCache, Date().timeIntervalSince(cached.at) < 30 {
+            return cached.value
+        }
+        let fresh = readTailscaleState()
+        tailscaleCache = (fresh, Date())
+        return fresh
+    }
+
+    private static func readTailscaleState() -> (state: String, warnings: Int) {
+        guard let ts = tailscalePath else { return ("absent", 0) }
+        let result = run(ts, ["status", "--json"], timeout: 8)
+        guard result.status == 0,
+              let data = result.out.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return ("unknown", 0) }
+        return (root["BackendState"] as? String ?? "unknown",
+                (root["Health"] as? [Any])?.count ?? 0)
+    }
+
+    /// 把 DERP 節點併進路由表。回傳這次新增了幾條。
+    ///
+    /// 有先後關係:derp-map 要跟控制平面拿,而控制平面本身得先通。
+    /// 所以第一次是「種子讓控制平面通 → 下一輪才補得到 DERP」,
+    /// 不是一次到位 —— 這也是為什麼跳板起來之後要再呼叫一次。
+    @discardableResult
+    static func refreshDERPRoutes() -> Int {
+        let derp = derpRoutes()
+        guard !derp.isEmpty else { return 0 }
+        var current = Set(routes())
+        let before = current.count
+        current.formUnion(derp)
+        guard current.count != before else { return 0 }
+        writeList(routesPath, current.sorted())
+        Log.write("跳板:DERP 路由 +\(current.count - before) 條(共 \(derp.count) 個節點)")
+        return current.count - before
+    }
 
     // MARK: - 設定
 
@@ -49,21 +183,33 @@ enum Relay {
         return out
     }
 
-    static var sshTarget: String { config()["host"] ?? "root@203.0.113.10" }
+    /// 沒設定就是空字串,不給預設值 —— 塞一個猜的位址進去,失敗訊息會變成
+    /// 「連不上某台你沒聽過的主機」,而真正的問題是 relay.conf 還沒產生。
+    static var sshTarget: String { config()["host"] ?? "" }
     static var sshKey: String? { config()["key"] }
     /// 跳板主機自己的位址必須排除,否則 SSH 連線會被自己導進去。
     static var relayHostIP: String {
-        sshTarget.split(separator: "@").last.map(String.init) ?? "203.0.113.10"
+        sshTarget.split(separator: "@").last.map(String.init) ?? ""
     }
 
     // MARK: - 清單讀寫
 
+    /// 種子與檔案內容取聯集。
+    ///
+    /// 原本是「檔案有內容就完全不看種子」。那讓種子只對全新安裝有效:
+    /// 這裡新增一段已知被擋的網段,已經跑過一次的機器永遠讀不到它 ——
+    /// 而那些正是最需要它的機器。症狀是改完程式、裝好了,行為卻沒變。
+    ///
+    /// 代價是使用者手動刪掉的種子會被加回來。可以接受:種子代表
+    /// 「已知被擋的基礎設施」,不是使用者偏好。要停用整個跳板有 off 模式。
     private static func readList(_ path: String, seed: [String]) -> [String] {
-        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return seed }
+        let text = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
         let items = text.split(separator: "\n")
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty && !$0.hasPrefix("#") }
-        return items.isEmpty ? seed : items
+        var merged = seed
+        for item in items where !merged.contains(item) { merged.append(item) }
+        return merged
     }
 
     private static func writeList(_ path: String, _ items: [String]) {
@@ -81,6 +227,29 @@ enum Relay {
               let m = RelayMode(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines))
         else { return .off }
         return m
+    }
+
+    /// 預設是 auto:第一次安裝的人不必知道跳板是什麼就會得到正確行為。
+    static func policy() -> RelayPolicy {
+        guard let raw = try? String(contentsOfFile: policyPath, encoding: .utf8),
+              let p = RelayPolicy(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines))
+        else { return .auto }
+        return p
+    }
+
+    static func setPolicy(_ p: RelayPolicy) -> [String: Any] {
+        writeList(policyPath, [p.rawValue])
+        if let fixed = p.fixedMode {
+            return set(fixed)
+        }
+        // auto 的重新判斷要停跳板、跑兩次探測、再開回來,前後大約二十秒。
+        // 這裡是 socket 伺服器的執行緒,而它是序列處理的 —— 同步做完的話
+        // 這二十秒內 helper 對所有指令都不回應,連選單十秒一次的輪詢都會塞住。
+        // 所以丟到背景做,先把當下狀態回給使用者,結果由下一次輪詢帶出來。
+        DispatchQueue.global().async {
+            RelayAuto.evaluate(reason: "使用者切到自動", forceProbe: true)
+        }
+        return status()
     }
 
     // MARK: - sshuttle 生命週期
@@ -110,7 +279,19 @@ enum Relay {
             .filter { $0.range(of: #"^sshuttle6?-\d+$"#, options: .regularExpression) != nil }
     }
 
+    /// 所有會動到 sshuttle 行程的路徑共用這一把。
+    ///
+    /// 動它的地方有五個:自動判斷、看門狗、探測、加路由、使用者切設定 ——
+    /// 分別跑在自檢執行緒、網路變化回呼與 socket 執行緒上。沒有序列化的話
+    /// 兩邊可能同時 start(),於是兩個 sshuttle 搶同一個 pidfile:
+    /// 收得掉的只有其中一個,另一個變成沒人管的孤兒,還留著 pf anchor 繼續重導。
+    ///
+    /// 用可重入鎖 —— RelayAuto 會在持有它的狀態下呼叫 start()/stop()。
+    static let processGate = NSRecursiveLock()
+
     static func stop() {
+        processGate.lock()
+        defer { processGate.unlock() }
         if let pid = runningPID { terminate(pid) }
         try? FileManager.default.removeItem(atPath: pidPath)
 
@@ -132,9 +313,15 @@ enum Relay {
 
     @discardableResult
     static func start(_ target: RelayMode) -> String? {
+        processGate.lock()
+        defer { processGate.unlock() }
+
         stop()
         guard target != .off else { return nil }
 
+        guard !sshTarget.isEmpty else {
+            return "還沒設定跳板主機 —— 填好 config.sh 再跑一次 sudo ./install.sh"
+        }
         let subnets = target == .all ? ["0/0"] : routes()
         guard !subnets.isEmpty else { return "路由表是空的,沒有東西需要跳板" }
 
@@ -147,19 +334,32 @@ enum Relay {
 
         var args = ["-r", sshTarget]
         args += subnets
-        args += ["-e", sshCommand,
-                 "-x", relayHostIP,
-                 "--daemon", "--pidfile", pidPath]
-
-        let result = run(sshuttle, args)
-        usleep(2_500_000)      // 給它時間建立連線並套用 pf 規則
-        if runningPID == nil {
-            return "sshuttle 沒有起來:\(result.out.trimmingCharacters(in: .whitespacesAndNewlines))"
+        args += ["-e", sshCommand]
+        args += ["-x", relayHostIP]
+        // smart 模式的路由是明訂的,使用者要導什麼是他的事,不代為排除。
+        if target == .all {
+            for net in bypassSubnets { args += ["-x", net] }
         }
-        return nil
+        args += ["--daemon", "--pidfile", pidPath]
+
+        let result = run(sshuttle, args, timeout: 60)
+
+        // 等 pidfile 出現,不要用固定秒數。路由多的時候(補完 DERP 大約 95 條)
+        // 它要建 SSH 連線再逐條寫 pf 規則,原本寫死的 2.5 秒會在還沒好的時候
+        // 判定失敗 —— 而 sshuttle 其實正常起來了,於是狀態變成「回報開不起來,
+        // 但背景真的有一個在跑」,下一輪還會再開一個。
+        for _ in 0..<60 {
+            if runningPID != nil { return nil }
+            usleep(250_000)
+        }
+        return "sshuttle 沒有起來:\(result.out.trimmingCharacters(in: .whitespacesAndNewlines))"
     }
 
     static func set(_ target: RelayMode) -> [String: Any] {
+        // 手動釘死的模式不經過 RelayAuto,所以 DERP 的補齊要在這裡做一次。
+        // 少了這步的症狀是「Tailscale 連得上但一直有 relay server unavailable」——
+        // 控制平面通了,資料平面的中繼卻停在幾個月前的節點清單上。
+        if target != .off { refreshDERPRoutes() }
         if let problem = start(target) {
             return ["ok": false, "error": problem]
         }
@@ -220,6 +420,82 @@ enum Relay {
         return added
     }
 
+    // MARK: - 管理路由與監看清單
+    //
+    // 路由有三種來源,能不能刪不一樣:
+    //   seed    程式裡的已知被擋網段 — 刪了會被 readList 的聯集加回來
+    //   derp    跟 derp-map 要的 — 刪了下次補 DERP 會再進來
+    //   custom  你自己加的或探測器學到的 — 這種才刪得掉
+    //
+    // 讓使用者按一個註定失效的刪除鈕,比不給他按更糟:東西消失了、
+    // 過一分鐘又出現,而畫面上沒有任何東西解釋為什麼。
+
+    private static let cidrPattern = #"^\d{1,3}(\.\d{1,3}){3}/\d{1,2}$"#
+
+    static func classified() -> [String: Any] {
+        let seeds = Set(seedRoutes)
+        let derp = Set(derpRoutes())
+        let items: [[String: String]] = routes().map { route in
+            let kind = seeds.contains(route) ? "seed"
+                : (derp.contains(route) ? "derp" : "custom")
+            return ["cidr": route, "kind": kind]
+        }
+        let watchSeeds = Set(seedWatch)
+        let watch: [[String: String]] = watchList().map { host in
+            ["host": host, "kind": watchSeeds.contains(host) ? "seed" : "custom"]
+        }
+        return ["ok": true, "routeItems": items, "watchItems": watch]
+    }
+
+    static func addRoute(_ raw: String) -> [String: Any] {
+        var cidr = raw.trimmingCharacters(in: .whitespaces)
+        // 只給單一位址就當成 /32 —— 使用者想加的通常是「這台主機」。
+        if cidr.range(of: #"^\d{1,3}(\.\d{1,3}){3}$"#, options: .regularExpression) != nil {
+            cidr += "/32"
+        }
+        guard cidr.range(of: cidrPattern, options: .regularExpression) != nil else {
+            return ["ok": false, "error": "格式要像 10.0.0.0/8 或 1.2.3.4"]
+        }
+        var list = Set(routes())
+        guard !list.contains(cidr) else { return classified() }
+        list.insert(cidr)
+        writeList(routesPath, list.sorted())
+        Log.write("路由 +\(cidr)(手動)")
+        if runningPID != nil { start(mode()) }   // 不重開的話 pf 規則不會更新
+        return classified()
+    }
+
+    static func removeRoute(_ raw: String) -> [String: Any] {
+        let cidr = raw.trimmingCharacters(in: .whitespaces)
+        if seedRoutes.contains(cidr) {
+            return ["ok": false, "error": "\(cidr) 是內建的已知被擋網段,刪掉會被自動加回來"]
+        }
+        // DERP 刪得掉 —— 只有在跳板重開時才會補回來,而那只發生在
+        // 判定這個網路會擋的時候。硬性擋下的話,換到不擋的網路之後
+        // 那些舊節點就永遠清不掉了。
+        var list = Set(routes())
+        guard list.remove(cidr) != nil else { return ["ok": false, "error": "路由表上沒有 \(cidr)"] }
+        writeList(routesPath, list.sorted())
+        Log.write("路由 -\(cidr)")
+        if runningPID != nil { start(mode()) }
+        return classified()
+    }
+
+    static func removeWatch(_ raw: String) -> [String: Any] {
+        let host = raw.trimmingCharacters(in: .whitespaces).lowercased()
+        if seedWatch.contains(host) {
+            return ["ok": false, "error": "\(host) 是內建的監看目標,刪掉會被自動加回來"]
+        }
+        var list = watchList()
+        guard let index = list.firstIndex(of: host) else {
+            return ["ok": false, "error": "監看清單上沒有 \(host)"]
+        }
+        list.remove(at: index)
+        writeList(watchPath, list)
+        Log.write("監看 -\(host)")
+        return classified()
+    }
+
     static func addWatch(_ host: String) -> [String: Any] {
         let clean = host.trimmingCharacters(in: .whitespaces).lowercased()
         guard clean.range(of: #"^[a-z0-9]([a-z0-9\-\.]*[a-z0-9])?$"#,
@@ -245,16 +521,40 @@ enum Relay {
         let current = mode()
         return [
             "ok": true,
+            "relayPolicy": policy().rawValue,
             "relayMode": active ? current.rawValue : RelayMode.off.rawValue,
             "relayRunning": active,
             "relayRoutes": current == .all ? ["0/0"] : routes(),
             "relayWatch": watchList(),
             "relayTarget": sshTarget,
+            "relayNetwork": RelayAuto.currentNetworkLabel(),
         ]
     }
 
-    /// 開機或設定變更後,把 sshuttle 帶回記錄下來的模式。
+    /// 手動釘死的政策沒有人看著。
+    ///
+    /// sshuttle 的 SSH 一斷它自己就結束 —— 換網路、睡醒、伺服器打個嗝都會 ——
+    /// 而 restoreSavedMode() 只在 helper 啟動時跑一次。於是使用者看到的是
+    /// 「跳板自己從智慧變回關閉」:設定其實沒變,是行程沒了,而 status()
+    /// 的模式是從行程算出來的,所以照實回報成 off。
+    ///
+    /// auto 政策不走這裡 —— RelayAuto 自己會發現狀態與判斷不符並補開。
+    static func supervise() {
+        guard let fixed = policy().fixedMode, fixed != .off else { return }
+        guard runningPID == nil else { return }
+        if let problem = start(fixed) {
+            Log.write("!! 跳板(\(fixed.rawValue))掉了,重開失敗 — \(problem)")
+        } else {
+            Log.write("跳板(\(fixed.rawValue))掉了,已重新開起來")
+        }
+    }
+
+    /// 開機或設定變更後,把 sshuttle 帶回該有的狀態。
     static func restoreSavedMode() {
+        guard policy() != .auto else {
+            RelayAuto.evaluate(reason: "啟動", forceProbe: true)
+            return
+        }
         let saved = mode()
         if saved != .off { start(saved) }
     }

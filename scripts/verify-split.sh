@@ -1,0 +1,321 @@
+#!/bin/bash
+# 驗證 WARP 與自家跳板的分流是否照設計走。
+#
+#   一般流量  → WARP
+#   Tailscale 控制平面 + 指定目的地 → 跳板 203.0.113.10
+#   tailnet 內部(100.64/10、fd7a::/48) → 直連
+#
+# 只讀不寫,任何一項不通就回傳 1。
+
+set -uo pipefail
+
+_CLI_RED='\033[0;31m'
+_CLI_GREEN='\033[0;32m'
+_CLI_YELLOW='\033[0;33m'
+_CLI_BLUE='\033[0;34m'
+_CLI_PURPLE='\033[0;35m'
+_CLI_CYAN='\033[0;36m'
+_CLI_GRAY='\033[0;90m'
+_CLI_NC='\033[0m'
+
+_CLI_CHECK="${_CLI_GREEN}[✓]${_CLI_NC}"
+_CLI_CROSS="${_CLI_RED}[✗]${_CLI_NC}"
+_CLI_WARN="${_CLI_YELLOW}[!]${_CLI_NC}"
+_CLI_INFO="${_CLI_CYAN}[i]${_CLI_NC}"
+
+FAILURES=0
+
+log_info()    { echo -e "$_CLI_INFO $*"; }
+log_success() { echo -e "$_CLI_CHECK $*"; }
+log_warn()    { echo -e "$_CLI_WARN $*"; }
+log_error()   { echo -e "$_CLI_CROSS $*"; FAILURES=$((FAILURES + 1)); }
+
+print_divider() {
+	local color="${1:-$_CLI_PURPLE}" label="${2:-}"
+	local width="${COLUMNS:-$(tput cols 2>/dev/null || echo 80)}"
+	local fill
+	if [[ -n "$label" ]]; then
+		printf -v fill '%*s' $((width - ${#label} - 6)) ''
+		printf '%b━━━━[%s]%s%b\n' "$color" "$label" "${fill// /━}" "$_CLI_NC"
+	else
+		printf -v fill '%*s' "$width" ''
+		printf '%b%s%b\n' "$color" "${fill// /━}" "$_CLI_NC"
+	fi
+}
+
+# 分類標題與其下的項目 — 項目縮排四格,由 log_* 自己帶符號。
+category() { echo -e "  ${_CLI_CYAN}$1/${_CLI_NC}"; }
+item()     { echo -en "    "; }
+
+# derp-map 上所有節點的 IPv4。跟 helper 用的是同一份資料來源,
+# 所以這裡驗的是「路由表跟得上 derp-map」,不是驗一份各自維護的清單。
+derp_node_ips() {
+	local ts
+	ts="$(command -v tailscale || echo /usr/local/bin/tailscale)"
+	[[ -x "$ts" ]] || return 0
+	"$ts" debug derp-map 2>/dev/null | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+for r in (d.get("Regions") or {}).values():
+    for n in (r.get("Nodes") or []):
+        ip = n.get("IPv4")
+        if ip and ip.count(".") == 3:
+            print(ip)
+' 2>/dev/null
+}
+
+SOCKET=/var/run/tw.haco.networkswitcher.sock
+# 跳板主機從 helper 的設定讀,不寫死 —— 寫死的話換一台機器就會拿別人的位址來比對。
+RELAY_HOST="$(sed -n 's/^host=.*@//p' \
+	"/Library/Application Support/Network Switcher/relay.conf" 2>/dev/null | head -1)"
+RELAY_HOST="${RELAY_HOST:-0.0.0.0}"
+WARP_STATUS=""   # 沒裝 warp-cli 時分流那節仍要讀得到,set -u 會抓未定義
+# 種子路由。缺任何一條,Tailscale 登入就會在這條線路上被 reset。
+REQUIRED_ROUTES=(192.200.0.0/24 199.165.136.0/24)
+# WARP 側必須排除的網段。100.64.0.0/10 在預設清單裡,一併確認沒被移除。
+#
+# 比對是把 warp-cli settings 轉小寫後做字串包含。IPv6 若被後台以未壓縮形式
+# 呈現(2606:b740:0049:: 之類),這裡會誤報缺少 —— 後台確定加過卻仍紅字時,
+# 先看 `warp-cli settings` 的原始字串再判斷。
+REQUIRED_EXCLUDES=(
+	100.64.0.0/10
+	fd7a:115c:a1e0::/48
+	192.200.0.0/24
+	2606:b740:49::/48
+	199.165.136.0/24
+	2606:b740:1::/48
+	"$RELAY_HOST/32"
+)
+REQUIRED_EXCLUDE_HOSTS=(
+	controlplane.tailscale.com
+	login.tailscale.com
+	log.tailscale.com
+	api.tailscale.com
+)
+
+echo ""
+print_divider "$_CLI_PURPLE" "WARP 分流驗證"
+echo ""
+
+# ── 跳板 ────────────────────────────────────────────────────────────────
+category "跳板"
+
+if [[ ! -S "$SOCKET" ]]; then
+	item; log_error "助手沒有在執行(${_CLI_BLUE}$SOCKET${_CLI_NC} 不存在)"
+	item; log_info "重跑安裝:${_CLI_BLUE}sudo ./install.sh${_CLI_NC}"
+	STATUS_JSON=""
+else
+	STATUS_JSON="$(printf 'status\n' | nc -U "$SOCKET" 2>/dev/null)"
+fi
+
+if [[ -n "$STATUS_JSON" ]]; then
+	read -r RELAY_POLICY RELAY_MODE RELAY_RUNNING RELAY_ROUTES <<<"$(
+		printf '%s' "$STATUS_JSON" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+print(d.get("relayPolicy", "?"), d.get("relayMode", "?"), d.get("relayRunning", False),
+      ",".join(d.get("relayRoutes", [])))
+' 2>/dev/null
+	)"
+
+	# 政策是使用者要的,模式是當下的結果。all 不管是誰選的都不行 ——
+	# 那會把所有 TCP 導進跳板,WARP 等於停用。
+	case "$RELAY_POLICY" in
+	auto)
+		item; log_success "設定 ${_CLI_CYAN}自動${_CLI_NC},目前 ${_CLI_CYAN}${RELAY_MODE}${_CLI_NC}"
+		;;
+	smart | off)
+		item; log_warn "設定 ${_CLI_YELLOW}${RELAY_POLICY}${_CLI_NC}(手動釘死,換網路不會自己調整)"
+		;;
+	all)
+		item; log_error "設定是 ${_CLI_YELLOW}all${_CLI_NC} — 所有 TCP 都走跳板,WARP 形同停用"
+		item; log_info "改回自動:${_CLI_BLUE}printf 'relay auto\\n' | nc -U $SOCKET${_CLI_NC}"
+		;;
+	*)
+		item; log_error "讀不到跳板設定"
+		;;
+	esac
+
+	for route in "${REQUIRED_ROUTES[@]}"; do
+		if [[ ",$RELAY_ROUTES," == *",$route,"* ]]; then
+			item; log_success "路由含 ${_CLI_BLUE}${route}${_CLI_NC}"
+		else
+			item; log_error "路由缺 ${_CLI_BLUE}${route}${_CLI_NC}"
+		fi
+	done
+
+	# DERP 只在跳板真的開著時才需要在路由上。關著代表這個網路沒擋,
+	# 那本來就不該有人被導走。
+	if [[ "$RELAY_RUNNING" == "True" ]]; then
+		DERP_HIT=0
+		while read -r ip; do
+			[[ -z "$ip" ]] && continue
+			[[ ",$RELAY_ROUTES," == *",$ip/32,"* ]] && DERP_HIT=$((DERP_HIT + 1))
+		done < <(derp_node_ips)
+		if [[ $DERP_HIT -gt 0 ]]; then
+			item; log_success "DERP 節點 ${_CLI_BLUE}${DERP_HIT}${_CLI_NC} 個在路由上"
+		else
+			item; log_error "路由上沒有任何 DERP 節點 — Tailscale 會卡在 no-derp-connection"
+		fi
+	fi
+fi
+
+echo ""
+
+# ── WARP ────────────────────────────────────────────────────────────────
+category "WARP"
+
+if ! command -v warp-cli >/dev/null 2>&1; then
+	item; log_warn "沒有 warp-cli,跳過 WARP 檢查"
+else
+	# 以流量實際有沒有走 WARP 為準,不是以 warp-cli 的狀態字串為準。
+	# 重連期間會出現 status=Connecting 但 trace 已經 warp=on ——
+	# 只看狀態字串的話,報告會自相矛盾:上面說未連線,下面說流量走 WARP。
+	WARP_STATUS="$(warp-cli status 2>&1 | head -1 | sed 's/Status update: //')"
+	WARP_FLAG="$(curl -s --max-time 6 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null |
+		sed -n 's/^warp=//p')"
+	if [[ "$WARP_FLAG" == "on" || "$WARP_FLAG" == "plus" ]]; then
+		item; log_success "流量走 WARP ${_CLI_GRAY}(${WARP_STATUS})${_CLI_NC}"
+	else
+		item; log_warn "沒走 WARP ${_CLI_GRAY}(${WARP_STATUS})${_CLI_NC} — 排除清單仍可檢查"
+	fi
+
+	SETTINGS="$(warp-cli settings 2>/dev/null | tr '[:upper:]' '[:lower:]')"
+	if [[ -z "$SETTINGS" ]]; then
+		item; log_error "讀不到 warp-cli settings"
+	else
+		MISSING=()
+		for net in "${REQUIRED_EXCLUDES[@]}"; do
+			[[ "$SETTINGS" == *"$net"* ]] || MISSING+=("$net")
+		done
+		for host in "${REQUIRED_EXCLUDE_HOSTS[@]}"; do
+			[[ "$SETTINGS" == *"$host"* ]] || MISSING+=("$host")
+		done
+
+		if [[ ${#MISSING[@]} -eq 0 ]]; then
+			item; log_success "排除清單完整(${#REQUIRED_EXCLUDES[@]} 網段 + ${#REQUIRED_EXCLUDE_HOSTS[@]} 網域)"
+		else
+			for entry in "${MISSING[@]}"; do
+				item; log_error "排除清單缺 ${_CLI_BLUE}${entry}${_CLI_NC}"
+			done
+			item; log_info "Zero Trust → Settings → WARP Client → Device settings → Split Tunnels"
+			# Team 帳號的話本機 warp-cli 改不動(Invalid account type),只能後台設;
+			# 消費者版直接 warp-cli tunnel ip add-range / tunnel host add 就好。
+		fi
+
+		# 只認 Fallback domains 那一段。整份比對的話,把 ts.net 誤加到
+		# Split Tunnels 的網域排除清單也會過關 —— 那是完全不同的設定。
+		FALLBACK_BLOCK="$(printf '%s\n' "$SETTINGS" |
+			awk '/fallback domains:/ {f=1; next} f && /^[^[:space:]]/ {f=0} f')"
+		if [[ "$FALLBACK_BLOCK" == *"ts.net"* ]]; then
+			item; log_success "Local Domain Fallback 含 ${_CLI_BLUE}ts.net${_CLI_NC}"
+		else
+			item; log_error "Local Domain Fallback 缺 ${_CLI_BLUE}ts.net → 100.100.100.100${_CLI_NC}"
+		fi
+	fi
+fi
+
+echo ""
+
+# ── Tailscale ───────────────────────────────────────────────────────────
+category "Tailscale"
+
+if ! command -v tailscale >/dev/null 2>&1 && [[ ! -x /usr/local/bin/tailscale ]]; then
+	item; log_warn "沒有 tailscale,跳過"
+else
+	TS="$(command -v tailscale || echo /usr/local/bin/tailscale)"
+	read -r TS_STATE TS_SUFFIX TS_SELF <<<"$(
+		"$TS" status --json 2>/dev/null | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+print(d.get("BackendState", "?"), d.get("MagicDNSSuffix") or "-", (d.get("Self") or {}).get("DNSName") or "-")
+' 2>/dev/null
+	)"
+
+	if [[ "$TS_STATE" == "Running" ]]; then
+		item; log_success "Running ${_CLI_GRAY}(${TS_SUFFIX})${_CLI_NC}"
+	else
+		item; log_error "狀態 ${_CLI_YELLOW}${TS_STATE:-讀不到}${_CLI_NC} — 控制平面可能沒通過跳板"
+	fi
+
+	if [[ "$TS_SELF" != "-" && -n "$TS_SELF" ]]; then
+		MAGIC_IP="$(dig +short +time=4 +tries=1 "${TS_SELF%.}" A 2>/dev/null | head -1)"
+		if [[ "$MAGIC_IP" == 100.* ]]; then
+			item; log_success "MagicDNS ${_CLI_GRAY}${TS_SELF%.}${_CLI_NC} → ${_CLI_BLUE}${MAGIC_IP}${_CLI_NC}"
+		else
+			item; log_error "MagicDNS 解不到 ${_CLI_GRAY}${TS_SELF%.}${_CLI_NC}"
+		fi
+	fi
+
+	# ts.net 應該由 Tailscale 自己接管,本機不該有 /etc/resolver/ts.net。
+	#
+	# 先整份取回再比對,不要 `scutil --dns | grep -q`:grep -q 命中就結束,
+	# scutil 收到 SIGPIPE,pipefail 於是把整條管線判成失敗(141)——
+	# 明明找得到卻回報「沒有」。
+	SCUTIL_DNS="$(scutil --dns 2>/dev/null)"
+	if [[ "$SCUTIL_DNS" == *100.100.100.100* ]]; then
+		item; log_success "ts.net 由 ${_CLI_BLUE}100.100.100.100${_CLI_NC} 負責"
+	else
+		item; log_error "系統解析器裡沒有 100.100.100.100"
+	fi
+	if [[ -e /etc/resolver/ts.net ]]; then
+		item; log_warn "有手寫的 ${_CLI_BLUE}/etc/resolver/ts.net${_CLI_NC} — 會跟 Tailscale 自己的管理打架"
+	fi
+fi
+
+echo ""
+
+# ── 分流 ────────────────────────────────────────────────────────────────
+category "分流"
+
+# cdn-cgi/trace 一次給出口 IP 與「這條連線有沒有走 WARP」,
+# 比只看 IP 可靠 —— 光憑 IP 不是跳板,推不出它就是走了 WARP。
+TRACE="$(curl -s --max-time 10 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null)"
+EGRESS="$(printf '%s\n' "$TRACE" | sed -n 's/^ip=//p')"
+WARP_FLAG="$(printf '%s\n' "$TRACE" | sed -n 's/^warp=//p')"
+
+if [[ -z "$EGRESS" ]]; then
+	item; log_error "量不到一般流量的出口"
+elif [[ "$EGRESS" == "$RELAY_HOST" ]]; then
+	item; log_error "一般流量的出口是跳板 ${_CLI_BLUE}${EGRESS}${_CLI_NC} — 全部流量都被導走了"
+else
+	item; log_success "一般流量出口 ${_CLI_BLUE}${EGRESS}${_CLI_NC} ${_CLI_GRAY}(不是跳板)${_CLI_NC}"
+fi
+
+case "$WARP_STATUS" in
+*Connected*)
+	if [[ "$WARP_FLAG" == "on" || "$WARP_FLAG" == "plus" ]]; then
+		item; log_success "一般流量確實走 WARP ${_CLI_GRAY}(warp=${WARP_FLAG})${_CLI_NC}"
+	else
+		item; log_error "WARP 說已連線,但流量沒走它 ${_CLI_GRAY}(warp=${WARP_FLAG:-讀不到})${_CLI_NC}"
+	fi
+	;;
+*)
+	item; log_info "WARP 未連線,一般流量走本地 ISP ${_CLI_GRAY}(warp=${WARP_FLAG:-?})${_CLI_NC}"
+	;;
+esac
+
+# 這裡原本有一條 curl 控制平面的檢查,拿掉了。它同時有兩個毛病:
+#
+#   · 不分辨路徑 —— WARP 沒排除控制平面時照樣 200,走的是 WARP 不是跳板。
+#   · 會誤報 —— 經 sshuttle 時本機 proxy 立刻握手成功,遠端那一段失敗才斷,
+#     curl 看到的是 reset。實測 Tailscale 明明 Running、健康警告 0,
+#     這條卻回 000。
+#
+# 控制平面通不通,Tailscale 自己的 BackendState 與 Health 是更準的答案,
+# 上面那節已經在看了。
+
+echo ""
+if [[ $FAILURES -eq 0 ]]; then
+	log_success "分流符合設計"
+else
+	log_error "共 ${FAILURES} 項不符,細節見上"
+fi
+echo ""
+print_divider "$_CLI_PURPLE"
+echo ""
+
+[[ $FAILURES -eq 0 ]]

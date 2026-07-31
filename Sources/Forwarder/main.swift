@@ -1,9 +1,9 @@
-// DNS Switcher 轉發器
+// Network Switcher 轉發器
 //
 // 在本機收原生 DNS 查詢(UDP + TCP),原封不動 POST 到 DoH 端點,再把回應送回去。
 // DoH 傳的就是 RFC 1035 的原始封包,所以這裡完全不需要解析 DNS 內容。
 //
-//   dnsswitcher-forwarder --listen 127.0.0.1 --upstream https://dns.example.com/dns-query
+//   networkswitcher-forwarder --listen 127.0.0.1 --upstream https://dns.example.com/dns-query
 //
 // 上游主機名的解析靠 /etc/hosts 釘死 — 這支程式跑起來時,系統 DNS 已經指向它自己。
 
@@ -49,9 +49,39 @@ let session: URLSession = {
     return URLSession(configuration: config)
 }()
 
+// 上游連續解不出來就重啟自己。
+//
+// URLSession 的連線池在網路整個換掉之後(有線換 Wi-Fi、VPN 上下線)有機會卡在
+// 一個永遠不會恢復的狀態:行程活著、埠也還監聽著,但每個查詢都石沉大海。
+// 從外面看就是「DNS 突然全死」,而且不會自己好。重啟能重建整個 session。
+//
+// 門檻放寬,因為真的沒網路時也會連續失敗 —— 那種情況重啟沒有意義,只是白費力氣。
+enum UpstreamHealth {
+    private static let restartAfter = 30
+    private static let lock = NSLock()
+    private static var streak = 0
+
+    static func record(success: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        if success {
+            streak = 0
+            return
+        }
+        streak += 1
+        if streak >= restartAfter {
+            note("!! 上游連續 \(streak) 次沒有回應 — 退出讓 launchd 重建連線")
+            exit(1)
+        }
+    }
+}
+
 /// 依序試每個上游,第一個成功就回傳。
 func resolve(_ query: Data, attempt: Int = 0, done: @escaping (Data?) -> Void) {
-    guard attempt < upstreams.count else { return done(nil) }
+    guard attempt < upstreams.count else {
+        UpstreamHealth.record(success: false)
+        return done(nil)
+    }
 
     var request = URLRequest(url: upstreams[attempt])
     request.httpMethod = "POST"
@@ -62,11 +92,39 @@ func resolve(_ query: Data, attempt: Int = 0, done: @escaping (Data?) -> Void) {
     session.dataTask(with: request) { data, response, _ in
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         if code == 200, let data, !data.isEmpty {
+            UpstreamHealth.record(success: true)
             done(data)
         } else {
             resolve(query, attempt: attempt + 1, done: done)
         }
     }.resume()
+}
+
+// MARK: - 監聽器健康狀況
+//
+// listener 進入 failed 之後就不再收封包,但行程本身還活著 —— launchd 的 KeepAlive
+// 只看行程在不在,救不了這種「人在心不在」的狀態,對外的症狀是 DNS 整個停擺。
+// 所以出事就主動退出,讓 launchd 用乾淨的狀態重新拉起來。
+
+func note(_ message: String) {
+    FileHandle.standardOutput.write(Data("\(message)\n".utf8))
+}
+
+func watch(_ listener: NWListener, _ kind: String) {
+    listener.stateUpdateHandler = { state in
+        switch state {
+        case .ready:
+            note("\(kind) \(listenAddress):\(listenPort) 開始監聽")
+        case .failed(let error):
+            note("!! \(kind) 監聽器失效:\(error) — 退出讓 launchd 重啟")
+            exit(1)
+        case .cancelled:
+            note("!! \(kind) 監聽器被取消 — 退出讓 launchd 重啟")
+            exit(1)
+        default:
+            break
+        }
+    }
 }
 
 // MARK: - UDP
@@ -81,6 +139,7 @@ func serveUDP() {
         FileHandle.standardError.write(Data("UDP \(listenPort) 綁定失敗\n".utf8))
         exit(1)
     }
+    watch(listener, "UDP")
 
     listener.newConnectionHandler = { connection in
         connection.start(queue: .global())
@@ -111,6 +170,7 @@ func serveTCP() {
         FileHandle.standardError.write(Data("TCP \(listenPort) 綁定失敗\n".utf8))
         exit(1)
     }
+    watch(listener, "TCP")
 
     listener.newConnectionHandler = { connection in
         connection.start(queue: .global())

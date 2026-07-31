@@ -126,10 +126,10 @@ func renderAppIcon(_ size: Int) -> CGImage {
 // MARK: - 選單列圖示
 //
 // Template image:只有黑色與 alpha 有意義,系統會依選單列明暗自動反轉。
-// 四個模式各有明確不同的輪廓,16px 也分得出來。
+// 兩個模式的輪廓明確不同,16px 也分得出來。
 
 enum Glyph: String, CaseIterable {
-    case campus, tunnel, outside, `default`
+    case outside, `default`
 }
 
 func renderMenuIcon(_ glyph: Glyph, size: Int) -> CGImage {
@@ -144,32 +144,6 @@ func renderMenuIcon(_ glyph: Glyph, size: Int) -> CGImage {
     ctx.setLineWidth(w)
 
     switch glyph {
-    case .campus:
-        // 學士帽:一片斜板 + 帽身 + 流蘇。
-        let c = s / 2
-        let half = s * 0.40
-        let boardY = s * 0.62
-        let path = CGMutablePath()
-        path.move(to: CGPoint(x: c - half, y: boardY))
-        path.addLine(to: CGPoint(x: c, y: boardY + s * 0.20))
-        path.addLine(to: CGPoint(x: c + half, y: boardY))
-        path.addLine(to: CGPoint(x: c, y: boardY - s * 0.20))
-        path.closeSubpath()
-        ctx.addPath(path)
-        ctx.fillPath()
-        // 帽身
-        ctx.move(to: CGPoint(x: c - s * 0.20, y: boardY - s * 0.085))
-        ctx.addLine(to: CGPoint(x: c - s * 0.20, y: s * 0.26))
-        ctx.addCurve(to: CGPoint(x: c + s * 0.20, y: s * 0.26),
-                     control1: CGPoint(x: c - s * 0.06, y: s * 0.16),
-                     control2: CGPoint(x: c + s * 0.06, y: s * 0.16))
-        ctx.addLine(to: CGPoint(x: c + s * 0.20, y: boardY - s * 0.085))
-        ctx.strokePath()
-
-    case .tunnel:
-        // 拱門 — 跟 App 圖示同一個記號。
-        drawArch(in: ctx, size: s, stroke: black, dot: black, ground: black)
-
     case .outside:
         // 地球:圓 + 赤道 + 一條經線。
         let r = s * 0.34

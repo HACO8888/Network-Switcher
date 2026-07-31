@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-APP_NAME="DNS Switcher"
+APP_NAME="Network Switcher"
 BUNDLE="build/$APP_NAME.app"
 
 rm -rf build
@@ -16,13 +16,13 @@ iconutil -c icns build/AppIcon.iconset -o "$BUNDLE/Contents/Resources/AppIcon.ic
 cp build/Resources/mode-*.png "$BUNDLE/Contents/Resources/"
 
 echo "→ 編譯特權助手"
-swiftc -O Sources/Helper/*.swift -o build/dnsswitcher-helper
+swiftc -O Sources/Helper/*.swift -o build/networkswitcher-helper
 
 echo "→ 編譯轉發器"
-swiftc -O Sources/Forwarder/main.swift -o build/dnsswitcher-forwarder
+swiftc -O Sources/Forwarder/main.swift -o build/networkswitcher-forwarder
 
 echo "→ 編譯選單列 App"
-swiftc -O -parse-as-library Sources/App/DNSSwitcherApp.swift -o "$BUNDLE/Contents/MacOS/$APP_NAME"
+swiftc -O -parse-as-library Sources/App/NetworkSwitcherApp.swift -o "$BUNDLE/Contents/MacOS/$APP_NAME"
 
 cat > "$BUNDLE/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -32,7 +32,7 @@ cat > "$BUNDLE/Contents/Info.plist" <<EOF
 	<key>CFBundleName</key><string>$APP_NAME</string>
 	<key>CFBundleDisplayName</key><string>$APP_NAME</string>
 	<key>CFBundleExecutable</key><string>$APP_NAME</string>
-	<key>CFBundleIdentifier</key><string>tw.haco.dnsswitcher</string>
+	<key>CFBundleIdentifier</key><string>tw.haco.networkswitcher</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
 	<key>CFBundleShortVersionString</key><string>1.0</string>
 	<key>CFBundleVersion</key><string>1</string>
@@ -45,7 +45,7 @@ EOF
 
 # 沒有 Developer ID 也要簽 — ad-hoc 簽章讓 Gatekeeper 願意執行本機編譯的程式。
 codesign --force --sign - "$BUNDLE" >/dev/null 2>&1 || true
-codesign --force --sign - build/dnsswitcher-helper >/dev/null 2>&1 || true
-codesign --force --sign - build/dnsswitcher-forwarder >/dev/null 2>&1 || true
+codesign --force --sign - build/networkswitcher-helper >/dev/null 2>&1 || true
+codesign --force --sign - build/networkswitcher-forwarder >/dev/null 2>&1 || true
 
 echo "✓ 完成:$BUNDLE"

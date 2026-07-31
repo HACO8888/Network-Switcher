@@ -1,10 +1,9 @@
 #!/bin/bash
-# DNS Switcher 安裝 — 需要 sudo。
+# Network Switcher 安裝 — 需要 sudo。
 #
 # 裝三個 LaunchDaemon:
 #   loopback  建立 127.0.0.2 別名(牆外模式的轉發器要綁它)
-#   doh-haco  127.0.0.1:53 → https://dns.example.com/dns-query
-#   doh-world 127.0.0.2:53 → Cloudflare + Google DoH
+#   doh-world 127.0.0.2:53 → 經 dns.example.com 中繼到公開解析器
 #   helper    unix socket,代 App 執行 networksetup
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -12,25 +11,78 @@ cd "$(dirname "$0")"
 [ "$(id -u)" = 0 ] || { echo "請用 sudo 執行:sudo ./install.sh"; exit 1; }
 
 REAL_USER="${SUDO_USER:-$(stat -f %Su /dev/console)}"
-FWD=/usr/local/libexec/dnsswitcher-forwarder
-[ -d "build/DNS Switcher.app" ] || { echo "還沒編譯。先跑:./build.sh"; exit 1; }
+FWD=/usr/local/libexec/networkswitcher-forwarder
+[ -d "build/Network Switcher.app" ] || { echo "還沒編譯。先跑:./build.sh"; exit 1; }
 
-DOH_HACO="https://dns.example.com/dns-query"
+# 部署專屬的值全部來自 config.sh —— 自己的主機位址不進版控。
+if [ ! -f config.sh ]; then
+	echo "找不到 config.sh。先複製範本再填:"
+	echo "    cp config.example.sh config.sh"
+	echo "    \$EDITOR config.sh"
+	echo
+	echo "還沒有跳板主機的話,看 docs/relay-host-setup.md(有一鍵腳本)。"
+	exit 1
+fi
+# shellcheck disable=SC1091
+. ./config.sh
+
+for required in RELAY_HOST DOH_URL DOH_HOST DOH_IP; do
+	eval "value=\${$required:-}"
+	[ -n "$value" ] || { echo "config.sh 裡的 $required 是空的"; exit 1; }
+done
+
 # 校網會 reset 直連 cloudflare-dns.com / dns.google 的 TLS(SNI 過濾),
-# 所以「牆外的世界」也走自己的伺服器中繼 — 伺服器在牆外,替我們去問公開解析器。
-DOH_WORLD="https://dns.example.com/world-query"
+# 所以「牆外的世界」走自己的伺服器中繼 — 伺服器在牆外,替我們去問公開解析器。
+DOH_WORLD="$DOH_URL"
+
+# ── 從舊名稱升級 ────────────────────────────────────────────────────────
+#
+# 這個專案原本叫 DNS Switcher,識別碼是 tw.haco.dnsswitcher.*。
+# 不主動卸掉的話,那三支 root daemon 會永遠留在系統上跑一份沒人維護的舊程式,
+# 而且它跟新版會搶同一個 unix socket 與 pf anchor。
+echo "→ 清掉舊名稱(DNS Switcher)的殘留"
+for old in helper doh-haco doh-world loopback; do
+	oldplist="/Library/LaunchDaemons/tw.haco.dnsswitcher.$old.plist"
+	[ -f "$oldplist" ] || continue
+	launchctl bootout system "$oldplist" 2>/dev/null || true
+	rm -f "$oldplist"
+	echo "  ✓ 卸掉 tw.haco.dnsswitcher.$old"
+done
+if [ -f /Library/LaunchAgents/tw.haco.dnsswitcher.app.plist ]; then
+	launchctl bootout "gui/$(id -u "$REAL_USER")/tw.haco.dnsswitcher.app" 2>/dev/null || true
+	rm -f /Library/LaunchAgents/tw.haco.dnsswitcher.app.plist
+fi
+# 狀態要搬過去,不然學到的路由、記住的網路清單、跳板模式全部歸零。
+if [ -d "/Library/Application Support/DNS Switcher" ] &&
+	[ ! -d "/Library/Application Support/Network Switcher" ]; then
+	mv "/Library/Application Support/DNS Switcher" "/Library/Application Support/Network Switcher"
+	echo "  ✓ 搬移狀態目錄(路由表與網路清單保留)"
+fi
+rm -f /usr/local/libexec/dnsswitcher-helper /usr/local/libexec/dnsswitcher-forwarder \
+	/var/run/tw.haco.dnsswitcher.sock /var/run/dnsswitcher-sshuttle.pid
+rm -rf "/Applications/DNS Switcher.app"
 
 echo "→ 釘住上游 IP(避免轉發器要靠自己解析自己)"
-python3 - <<'PYEOF'
-import pathlib
-BEGIN, END = "# >>> dns-switcher >>>", "# <<< dns-switcher <<<"
+DOH_IP="$DOH_IP" DOH_HOST="$DOH_HOST" python3 - <<'PYEOF'
+import os, pathlib
+BEGIN, END = "# >>> network-switcher >>>", "# <<< network-switcher <<<"
 block = f"""{BEGIN}
 # 轉發器啟動時系統 DNS 已指向它自己,解析上游主機名會死鎖。
-# 這幾行把上游 IP 釘死,打斷這個循環。伺服器換 IP 時要一起改。
-203.0.113.10  dns.example.com
+# 這幾行把上游 IP 釘死,打斷這個循環。伺服器換 IP 時要一起改 config.sh。
+{os.environ['DOH_IP']}  {os.environ['DOH_HOST']}
 {END}"""
 p = pathlib.Path("/etc/hosts")
 text = p.read_text()
+
+# 舊名稱的區塊要一併清掉,否則 /etc/hosts 會同時釘著兩筆,
+# 而其中一筆指向你可能已經換掉的舊伺服器 —— 那種錯最難查。
+OLD_BEGIN, OLD_END = "# >>> dns-switcher >>>", "# <<< dns-switcher <<<"
+if OLD_BEGIN in text:
+    head, rest = text.split(OLD_BEGIN, 1)
+    tail = rest.split(OLD_END, 1)[1] if OLD_END in rest else ""
+    text = head.rstrip("\n") + "\n" + tail.lstrip("\n")
+    print("  已移除舊名稱的釘選區塊")
+
 if BEGIN in text:
     head, rest = text.split(BEGIN, 1)
     tail = rest.split(END, 1)[1] if END in rest else ""
@@ -43,12 +95,18 @@ PYEOF
 
 echo "→ 安裝特權元件"
 mkdir -p /usr/local/libexec
-install -m 755 -o root -g wheel build/dnsswitcher-helper /usr/local/libexec/dnsswitcher-helper
-install -m 755 -o root -g wheel build/dnsswitcher-forwarder "$FWD"
+install -m 755 -o root -g wheel build/networkswitcher-helper /usr/local/libexec/networkswitcher-helper
+install -m 755 -o root -g wheel build/networkswitcher-forwarder "$FWD"
 
 daemon() { # $1=標籤  $2...=程式與參數
 	local label="$1"; shift
 	local plist="/Library/LaunchDaemons/$label.plist"
+	# 這些服務壞掉時原本什麼痕跡都不留,查一次問題要重建整條證據鏈。
+	# 標準輸出一律落到 /var/log,下次直接看 log 就知道斷在哪。
+	#
+	# 用 -stdout 後綴跟 helper 自己寫的 networkswitcher-helper.log 分開:
+	# 那支有自己的輪替邏輯,兩個寫入者共用同一個檔會在改名時把訊息寫進舊 fd。
+	local log="/var/log/networkswitcher-${label##*.}-stdout.log"
 	{
 		echo '<?xml version="1.0" encoding="UTF-8"?>'
 		echo '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
@@ -60,6 +118,8 @@ daemon() { # $1=標籤  $2...=程式與參數
 		echo '	<key>RunAtLoad</key><true/>'
 		echo '	<key>KeepAlive</key><true/>'
 		echo '	<key>ThrottleInterval</key><integer>5</integer>'
+		echo "	<key>StandardOutPath</key><string>$log</string>"
+		echo "	<key>StandardErrorPath</key><string>$log</string>"
 		echo '</dict></plist>'
 	} > "$plist"
 	chown root:wheel "$plist"
@@ -71,12 +131,12 @@ daemon() { # $1=標籤  $2...=程式與參數
 
 echo "→ 註冊背景服務"
 # loopback 別名要先於轉發器;轉發器有 KeepAlive,別名還沒好會自動重試。
-LOOPBACK_PLIST=/Library/LaunchDaemons/tw.haco.dnsswitcher.loopback.plist
+LOOPBACK_PLIST=/Library/LaunchDaemons/tw.haco.networkswitcher.loopback.plist
 cat > "$LOOPBACK_PLIST" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-	<key>Label</key><string>tw.haco.dnsswitcher.loopback</string>
+	<key>Label</key><string>tw.haco.networkswitcher.loopback</string>
 	<key>ProgramArguments</key>
 	<array>
 		<string>/sbin/ifconfig</string><string>lo0</string>
@@ -88,23 +148,26 @@ EOF
 chown root:wheel "$LOOPBACK_PLIST"; chmod 644 "$LOOPBACK_PLIST"
 launchctl bootout system "$LOOPBACK_PLIST" 2>/dev/null || true
 launchctl bootstrap system "$LOOPBACK_PLIST"
-echo "  ✓ tw.haco.dnsswitcher.loopback"
+echo "  ✓ tw.haco.networkswitcher.loopback"
 
-daemon tw.haco.dnsswitcher.doh-haco \
-	"$FWD" --listen 127.0.0.1 --upstream "$DOH_HACO"
+# 舊版還有一支綁 127.0.0.1 的 doh-haco。這次移除「挖地道」模式,
+# 一併卸掉 —— 留著會是一支沒有任何模式指向它的常駐行程。
+launchctl bootout system /Library/LaunchDaemons/tw.haco.networkswitcher.doh-haco.plist 2>/dev/null || true
+rm -f /Library/LaunchDaemons/tw.haco.networkswitcher.doh-haco.plist
 
-daemon tw.haco.dnsswitcher.doh-world \
+daemon tw.haco.networkswitcher.doh-world \
 	"$FWD" --listen 127.0.0.2 --upstream "$DOH_WORLD"
 
-daemon tw.haco.dnsswitcher.helper /usr/local/libexec/dnsswitcher-helper
+daemon tw.haco.networkswitcher.helper /usr/local/libexec/networkswitcher-helper
 
 echo "→ 設定跳板"
-STATE="/Library/Application Support/DNS Switcher"
+STATE="/Library/Application Support/Network Switcher"
 mkdir -p "$STATE"
-KEY="$(eval echo ~"$REAL_USER")/.ssh/id_ed25519"
+KEY="${RELAY_KEY:-$(eval echo ~"$REAL_USER")/.ssh/id_ed25519}"
 cat > "$STATE/relay.conf" <<EOF
 # sshuttle 連過去的跳板主機。helper 以 root 執行,所以這把金鑰要 root 讀得到。
-host=root@203.0.113.10
+# 這個檔由 install.sh 依 config.sh 產生,手改會在下次安裝時被蓋掉。
+host=$RELAY_HOST
 key=$KEY
 EOF
 chmod 600 "$STATE/relay.conf"
@@ -116,46 +179,49 @@ else
 fi
 
 echo "→ 安裝 App"
-rm -rf "/Applications/DNS Switcher.app"
-cp -R "build/DNS Switcher.app" /Applications/
-chown -R "$REAL_USER" "/Applications/DNS Switcher.app"
+rm -rf "/Applications/Network Switcher.app"
+cp -R "build/Network Switcher.app" /Applications/
+chown -R "$REAL_USER" "/Applications/Network Switcher.app"
 
 echo "→ 設定登入時自動啟動"
-AGENT=/Library/LaunchAgents/tw.haco.dnsswitcher.app.plist
+AGENT=/Library/LaunchAgents/tw.haco.networkswitcher.app.plist
 cat > "$AGENT" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-	<key>Label</key><string>tw.haco.dnsswitcher.app</string>
+	<key>Label</key><string>tw.haco.networkswitcher.app</string>
 	<key>ProgramArguments</key>
-	<array><string>/Applications/DNS Switcher.app/Contents/MacOS/DNS Switcher</string></array>
+	<array><string>/Applications/Network Switcher.app/Contents/MacOS/Network Switcher</string></array>
 	<key>RunAtLoad</key><true/>
 	<!-- 不設 KeepAlive — 選單裡的「結束」要真的能結束。 -->
 </dict></plist>
 EOF
 chown root:wheel "$AGENT"; chmod 644 "$AGENT"
 UID_OF_USER="$(id -u "$REAL_USER")"
-launchctl bootout "gui/$UID_OF_USER/tw.haco.dnsswitcher.app" 2>/dev/null || true
+launchctl bootout "gui/$UID_OF_USER/tw.haco.networkswitcher.app" 2>/dev/null || true
 launchctl bootstrap "gui/$UID_OF_USER" "$AGENT" 2>/dev/null || true
-echo "  ✓ tw.haco.dnsswitcher.app"
+echo "  ✓ tw.haco.networkswitcher.app"
 
 sleep 3
 echo
 echo "=========== 驗證 ==========="
-for d in loopback doh-haco doh-world helper; do
+for d in loopback doh-world helper; do
 	printf "  %-10s " "$d"
-	launchctl print "system/tw.haco.dnsswitcher.$d" >/dev/null 2>&1 && echo "已載入" || echo "未載入"
+	launchctl print "system/tw.haco.networkswitcher.$d" >/dev/null 2>&1 && echo "已載入" || echo "未載入"
 done
 printf "  %-10s " "127.0.0.2"
 ifconfig lo0 | grep -q 127.0.0.2 && echo "別名已建立" || echo "別名缺失"
 echo
 echo "  轉發器回應測試"
-printf "    挖地道     127.0.0.1  "
-dig +short +time=3 +tries=1 @127.0.0.1 example.com 2>/dev/null | head -1 || true
+# 剛起來的轉發器第一次查詢要先跟上游建 TLS 連線,實測會超過兩秒。
+# 逾時抓太短會把還在暖機的轉發器誤判成掛掉。
 printf "    牆外的世界 127.0.0.2  "
-dig +short +time=4 +tries=1 @127.0.0.2 example.com 2>/dev/null | head -1 || true
+dig +short +time=8 +tries=1 @127.0.0.2 example.com 2>/dev/null | head -1 || true
 echo
 echo "  跳板"
 printf "    模式: "; cat "$STATE/relay-mode.txt" 2>/dev/null || echo "off(尚未設定)"
 echo
-echo "完成。到 /Applications 開啟「DNS Switcher」,圖示會出現在選單列右側。"
+echo "  選單列圖示變成驚嘆號、或行為不如預期時,先看這裡:"
+echo "    tail -f /var/log/networkswitcher-helper.log"
+echo
+echo "完成。到 /Applications 開啟「Network Switcher」,圖示會出現在選單列右側。"
