@@ -1,17 +1,35 @@
 # Network Switcher
 
-校網封鎖 DNS,這是繞過它的兩件東西:一台自架的加密解析器,和一個切換模式的 macOS 選單列 App。
+一個 macOS 選單列 App,讓被封鎖的網路照樣能用 —— 加密 DNS 與 SSH 跳板,而且**自己判斷什麼時候該開**。
 
-## 校網實測
+校園網路封鎖的不只 DNS:公開的 DoH 供應商被 SNI 過濾切斷、VPN 網域被 DNS 沉洞、
+Tailscale 的控制平面與 DERP 一起被擋。這個專案處理的就是這一整層。
 
-| Port | 校網可用 | 說明 |
+| | |
+|---|---|
+| **自動判斷** | 偵測這個網路擋不擋 Tailscale,擋就開跳板、不擋就關。判斷連同閘道 MAC 記起來,換回同一個網路立刻套用 |
+| **加密 DNS** | 自架網域的 DoH。公開供應商的名字都在黑名單上,自架的不可能在一份人工維護的清單裡 |
+| **SSH 跳板** | 只導被擋的目的地,其餘直連。Tailscale 的基礎設施(含 88 個 DERP 節點)自動納入 |
+| **跟 WARP 共存** | 一般流量走 WARP,指定流量走自己的跳板 |
+
+需要 macOS 14 以上、一台能 SSH 的主機當跳板,以及一個自己的網域。
+
+> 這份文件裡的位址與網域都是文件用的範例值([RFC 5737](https://www.rfc-editor.org/rfc/rfc5737)),
+> 實際部署填在 `config.sh`,不進版控。
+
+## 這個網路擋了什麼
+
+以下是在校園網路上實測的結果。**這些數字是每一個設計決定的依據** ——
+沒有它們,底下那些看起來多餘的防護都會像是過度工程。
+
+| Port | 可用 | 說明 |
 |---|---|---|
-| 53 | 僅 192.0.0.0/16 | 只有校內 resolver 通得過 |
+| 53 | 僅校內網段 | 只有校內 resolver 通得過 |
 | 853 | ❌ | DoT 標準埠被明確封鎖 |
 | 5353 | ❌ | |
 | 52 / 80 / 443 / 8443 | ✅ | |
 
-但**光是走 443 還不夠** — 校網還在做 SNI 過濾:
+但**光是走 443 還不夠** —— 還有一層 SNI 過濾:
 
 ```
 $ curl https://cloudflare-dns.com/dns-query
@@ -22,7 +40,7 @@ $ curl https://cloudflare-dns.com/dns-query
 
 TCP 連得上、DNS 也解得到,但 TLS Client Hello 一帶上已知 DoH 供應商的名字就被切斷。
 
-| 供應商 | 校網 |
+| 供應商 | 結果 |
 |---|---|
 | cloudflare-dns.com · dns.google · quad9 · mullvad · opendns · nextdns · twnic | ❌ TLS 被 reset |
 | dns.adguard-dns.com · doh.sb | ✅ 還沒被列入 |
@@ -30,7 +48,8 @@ TCP 連得上、DNS 也解得到,但 TLS Client Hello 一帶上已知 DoH 供應
 
 完整的封鎖實測(埠、SNI、DNS 沉洞三種手法逐一分辨)見 [docs/campus-blocking.md](docs/campus-blocking.md);所有要處理的位址(Tailscale 控制平面、88 個 DERP 節點、Cloudflare 端點)整理在 [docs/endpoints.md](docs/endpoints.md),可用 `./scripts/dump-endpoints.sh` 重新產生。
 
-結論:**只有自架網域可靠**。連「牆外的世界」模式也得經由自己的伺服器中繼 —— 校內看到的永遠只有 `dns.example.com`,伺服器在牆外替你去問公開解析器。
+結論:**只有自架網域可靠**。所以「牆外的世界」也得經由自己的伺服器中繼 ——
+路上看到的永遠只有 `dns.example.com`,伺服器替你去問公開解析器。
 
 ## 兩個模式
 
@@ -39,7 +58,7 @@ TCP 連得上、DNS 也解得到,但 TLS Client Hello 一帶上已知 DoH 供應
 | 🛰️ 牆外的世界 | 127.0.0.2 → `dns.example.com/world-query` | 中繼到公開解析器,不經本機過濾 |
 | 🔄 原始狀態 | DHCP | 還原 |
 
-原本還有「校內解析器」(192.0.13.x)與「挖地道」(127.0.0.1 → AdGuard 過濾)兩個模式,已經移除 —— 沒在用的模式意味著一支沒人指向的常駐轉發器,和選單上兩格永遠不會被按的東西。`install.sh` 會順手卸掉舊的 `doh-haco` daemon,helper 啟動時也會把記著的舊模式改記成「原始狀態」。
+原本還有「校內解析器」與「挖地道」(127.0.0.1 → 自架 AdGuard 過濾)兩個模式,已經移除 —— 沒在用的模式意味著一支沒人指向的常駐轉發器,和選單上兩格永遠不會被按的東西。`install.sh` 會順手卸掉舊的 `doh-haco` daemon,helper 啟動時也會把記著的舊模式改記成「原始狀態」。
 
 ## 跳板
 
@@ -160,7 +179,16 @@ $ tailscale status
 
 WARP 當預設出口、Tailscale 控制平面與指定目的地走自家跳板,兩件事要對齊才成立。
 
-跳板這邊只導清單上的目的地,其餘直連,所以本來就不會跟 WARP 搶流量。要動的是 WARP 那邊 —— 而且**動不了本機**:這台是 Team 帳號(`warp-cli tunnel host add` 回 `Invalid account type`),`warp-cli settings` 裡每條 split tunnel 都標 `(network policy)`。只能在 Zero Trust 後台的 Device settings 設。
+跳板這邊只導清單上的目的地,其餘直連,所以本來就不會跟 WARP 搶流量。要動的是 WARP 那邊。
+
+**改哪裡取決於帳號型態** —— 用 `warp-cli registration show` 看:
+
+| `Account type` | 怎麼改 |
+|---|---|
+| `Free`(消費者版) | 本機直接下 `warp-cli tunnel ip add-range` / `tunnel host add` / `dns fallback add` |
+| `Team`(Zero Trust) | 本機一律回 `Invalid account type`,`warp-cli settings` 每條都標 `(network policy)` —— 只能在後台的 Device settings 設 |
+
+Team 版還有一個坑:加完排除規則 WARP 會自己斷線(`Reason: Settings Changed`),要手動重連。
 
 **Split Tunnels → Exclude(IP)**
 
@@ -285,9 +313,15 @@ helper daemon(root)
 
 轉發器常駐,切換只是改 `networksetup` 指向哪個位址 —— 不需要重啟或重設定任何服務。
 
-### 為什麼不用 SMAppService
+### 安裝為什麼要一次 sudo
 
-`SMAppService` 註冊特權 daemon 需要有效的 code signing 身分,這台機器沒有。改用一次性 `sudo ./install.sh` 安裝 LaunchDaemon,執行期行為完全相同:root daemon 常駐、切換零密碼、App 本身不需要特權。
+`SMAppService` 可以讓 App 自己註冊特權服務,使用者只要在系統設定按一下允許 ——
+但它要求 App 有有效的簽章身分。這個專案先前是 ad-hoc 簽的,所以走 `install.sh`
+裝 LaunchDaemon。
+
+**現在簽章與公證都到位了**(Developer ID、hardened runtime、公證票據),
+SMAppService 的前提條件已經備齊,遷移是待辦事項。在那之前執行期行為完全相同:
+root daemon 常駐、切換零密碼、App 本身不需要特權。
 
 ### 為什麼自己寫轉發器
 
@@ -299,9 +333,14 @@ DoH 本質是把原始 DNS 封包 POST 出去再收回來 —— 不需要解析
 
 ### Bootstrap 死鎖
 
-轉發器啟動時系統 DNS 已經指向它自己,要解析上游主機名就會死鎖。`install.sh` 在 `/etc/hosts` 釘死 `dns.example.com` 的 IP 打斷循環。**伺服器換 IP 時要一起改這裡。**
+轉發器啟動時系統 DNS 已經指向它自己,要解析上游主機名就會死鎖。
+把上游 IP 釘進 `/etc/hosts` 打斷這個循環。
 
-現在只剩「牆外的世界」用得到上游,所以只需要釘這一筆。
+這件事現在由 **helper 自己維護**(它本來就是 root),不再由 `install.sh` 代勞 ——
+啟動時對一次、設定改變時重寫,清空設定會連區塊一起移掉。留一筆指向舊伺服器的
+釘選是最難查的那種錯:DNS 看起來有設定、實際上打不通,而錯誤訊息完全不提它。
+
+換伺服器只要改 `config.sh` 再重裝。
 
 ### 判斷「現在走哪個網路」
 

@@ -11,6 +11,11 @@
   **改了 `Sources/Helper/` 或 `Sources/Forwarder/` 就一定要重裝才會生效** ——
   跑著的是 `/usr/local/libexec/` 底下那份,不是 `build/`。
 - 驗證用 `./scripts/verify-split.sh`,它會一次檢查跳板、WARP 排除清單、Tailscale 與分流。
+- **簽章是自動的,不要手動 codesign。** `build.sh` 與 `package.sh` 會偵測
+  Developer ID Application 憑證:有就用它簽(含 hardened runtime 與時間戳),
+  沒有就退回 ad-hoc。存過 `notary` 鑰匙圈憑證的話 `package.sh` 還會自動公證並釘票據。
+  **ad-hoc 簽章是內容雜湊,每次重建都會變** —— 反覆重建再覆蓋同一個 bundle id
+  會讓系統對它的快取身分對不上,實測會出現「App 啟動後立刻 exit 0、沒有任何訊息」。
 
 ## 不要做的事
 
