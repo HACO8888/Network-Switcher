@@ -31,7 +31,13 @@ cat > "$BUNDLE/Contents/Info.plist" <<EOF
 	<key>CFBundleName</key><string>$APP_NAME</string>
 	<key>CFBundleDisplayName</key><string>$APP_NAME</string>
 	<key>CFBundleExecutable</key><string>$APP_NAME</string>
-	<key>CFBundleIdentifier</key><string>tw.haco.networkswitcher</string>
+	<!-- 刻意不是 tw.haco.networkswitcher。
+	     那個 id 在這台機器上被系統擋住:任何用它的 App 一啟動就 exit 0,
+	     沒有 crash log、沒有任何訊息,連 launchd 都只回報 last exit code = 0。
+	     排除過的:簽章(ad-hoc 與 Developer ID 都試過)、公證、LaunchAgent、
+	     LaunchServices 重新註冊、背景項目登記(sfltool dumpbtm 顯示 enabled/allowed)、
+	     重新開機、系統上重複的 bundle。換一個沒有歷史包袱的 id 就正常。 -->
+	<key>CFBundleIdentifier</key><string>tw.haco.netswitcher</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
 	<key>CFBundleShortVersionString</key><string>1.0</string>
 	<key>CFBundleVersion</key><string>1</string>
