@@ -64,6 +64,53 @@ enum RelayAuto {
         return Identity(gateway: gateway, mac: mac, interface: interface)
     }
 
+    // MARK: - pf 重導失效的自動修復
+    //
+    // 症狀:跳板在跑、路由表上也有那個網段,但流量還是走實體介面被擋。
+    // 實測發生在 WARP 連斷之後 —— 它的排除機制會切路由,跟 sshuttle 的
+    // pf 重導搶同一段。
+    //
+    // 修法是**重建** base ruleset 再重開 sshuttle,不是清空:
+    //
+    //     只 pfctl -F all(清空)                 → 控制平面 000
+    //     補上 -f /etc/pf.conf + 重開跳板         → 控制平面 200
+    //
+    // 所以這裡只做 `-f`。`-F all` 單獨跑會連系統開機時載入的規則一起清掉,
+    // 到下次重開機之前防火牆都是空的 —— 自動化絕不能做那件事。
+
+    private nonisolated(unsafe) static var lastRepair: Date?
+    /// 兩次修復之間至少隔這麼久。修不好的話重複重建 pf 只會讓事情更糟,
+    /// 而且會把真正的原因(例如 SSH 根本連不上)蓋掉。
+    private static let repairCooldown: TimeInterval = 10 * 60
+
+    /// 跳板在跑但重導沒生效時,重建 pf 並重開 sshuttle。
+    ///
+    /// 觸發條件刻意收得很緊:**跳板在跑**,而且**綁實體介面**的探測仍然失敗。
+    /// 不綁介面的話,WARP 連著時探測會走 utun 而測不到重導 ——
+    /// 那會讓這支自動修復在完全正常的情況下不斷重建防火牆。
+    static func repairRedirectIfBroken() {
+        guard Relay.policy() != .off, Relay.runningPID != nil else { return }
+        if let last = lastRepair, Date().timeIntervalSince(last) < repairCooldown { return }
+        guard let id = identity(), !id.interface.isEmpty else { return }
+
+        var args = ["-sS", "--max-time", "8", "-o", "/dev/null", "--interface", id.interface]
+        args.append(probeURL)
+        guard run("/usr/bin/curl", args).status != 0 else { return }   // 導得好好的
+
+        lastRepair = Date()
+        Log.write("跳板在跑但重導失效(綁 \(id.interface) 探測不通),重建 pf 並重開")
+        let reload = run("/sbin/pfctl", ["-f", "/etc/pf.conf"], timeout: 20)
+        if reload.status != 0 {
+            Log.write("!! pfctl -f 失敗:\(reload.out.prefix(160))")
+        }
+        Relay.start(.smart)
+
+        // 修完再量一次並記錄結果 —— 自動重建防火牆卻不留痕跡,
+        // 之後沒有人查得出「當時到底發生什麼」。
+        let after = run("/usr/bin/curl", args)
+        Log.write(after.status == 0 ? "重導已恢復" : "!! 重建後仍不通,可能不是 pf 的問題")
+    }
+
     /// 這個網路的判定結果,給介面說明「跳板為什麼是開的」。
     ///
     /// 沒有這個的話,面板只能顯示「跳板:智慧」——使用者看不出那是自己選的

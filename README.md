@@ -131,7 +131,12 @@ $ sudo pfctl -s Anchors
   sshuttle-12297 / -12298 / -12299 / -12300     ← 只有一個 sshuttle 在跑
 ```
 
-空的 anchor 無害,但跟 WARP 的 anchor 疊在一起時實測會讓某些網段的重導失靈 —— 症狀是跳板明明在跑、路由表上也有,某個目的地卻照樣走直連被擋。重建整份 pf 就會好:
+**helper 現在會自動修這件事。** 每分鐘的自檢裡,若跳板在跑、而綁實體介面的探測
+仍然不通,就重載 base ruleset 並重開 sshuttle,前後都寫 log。觸發條件刻意收得很緊 ——
+不綁介面的話,WARP 連著時探測會走 utun 而測不到重導,那會讓它在完全正常的情況下
+不斷重建防火牆。兩次修復之間至少隔十分鐘:修不好時重複重建只會蓋掉真正的原因。
+
+底下是手動的做法,自動修復沒解決時用。空的 anchor 無害,但跟 WARP 的 anchor 疊在一起時實測會讓某些網段的重導失靈 —— 症狀是跳板明明在跑、路由表上也有,某個目的地卻照樣走直連被擋。重建整份 pf 就會好:
 
 ```sh
 sudo pfctl -F all && sudo pfctl -f /etc/pf.conf
@@ -343,9 +348,34 @@ helper daemon(root)
 但它要求 App 有有效的簽章身分。這個專案先前是 ad-hoc 簽的,所以走 `install.sh`
 裝 LaunchDaemon。
 
-**現在簽章與公證都到位了**(Developer ID、hardened runtime、公證票據),
-SMAppService 的前提條件已經備齊,遷移是待辦事項。在那之前執行期行為完全相同:
-root daemon 常駐、切換零密碼、App 本身不需要特權。
+簽章與公證後來都到位了(Developer ID、hardened runtime、公證票據),
+前提條件已經備齊。**但實測之後決定不遷移。**
+
+用一個丟棄式的測試 bundle 探過:
+
+```
+註冊前: notFound
+register(): 失敗 — Operation not permitted (SMAppServiceErrorDomain code=1)
+註冊後: requiresApproval
+```
+
+兩個訊號互相矛盾 —— 系統顯然收下了註冊(狀態變了),但 `register()` 同時報錯。
+決定性的證據(daemon 真的被 launchd 拉起來)需要有人在系統設定按下核准,
+拿不到那個確認就等於在賭。
+
+而失敗的代價不對稱:
+
+| | `install.sh` | SMAppService |
+|---|---|---|
+| 成本 | 安裝時一次 `sudo` | 免 sudo |
+| 壞掉時 | `launchctl print` 看得到、plist 是純文字、可以手動 bootstrap | 全部進背景項目管理 |
+
+這台機器已經示範過該子系統的靜默拒絕:一個 bundle id 被擋住,任何用它的 App
+一啟動就 `exit 0`,沒有 crash log、沒有訊息,最後只能換 id 解決。把 helper、
+轉發器、跳板**全部**押進同一個地方,省下的是一次 `sudo`,賭上的是
+「壞掉時完全沒有錯誤訊息」——不划算。
+
+執行期行為兩者相同:root daemon 常駐、切換零密碼、App 本身不需要特權。
 
 ### 為什麼自己寫轉發器
 

@@ -316,6 +316,9 @@ Thread.detachNewThread {
         // 每分鐘停一次等於每分鐘砍斷一次所有經跳板的連線。
         RelayAuto.evaluate(reason: "定期自檢")
         Relay.supervise()
+        // 跳板在跑卻沒導走流量 —— 那是 pf 被別人蓋掉了,不是它死了,
+        // 所以 supervise() 看不出來(行程還在)。
+        RelayAuto.repairRedirectIfBroken()
     }
 }
 
