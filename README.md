@@ -138,6 +138,17 @@ sudo pfctl -F all && sudo pfctl -f /etc/pf.conf
 printf 'relay smart\n' | nc -U /var/run/tw.haco.networkswitcher.sock
 ```
 
+**這兩個指令要成對,不要只跑 `-F all`。** 拆開跑過一次,結果很明確:
+
+| 做的事 | 控制平面 |
+|---|---|
+| 只 `pfctl -F all`(清空) | ✗ 000 |
+| 補上 `pfctl -f /etc/pf.conf` + 重開跳板 | ✓ 200 |
+
+有效的是**重建**而不是清空 —— sshuttle 要有完整的 base ruleset 才掛得上自己的 anchor。
+而 `-F all` 單獨跑會連系統開機時載入的規則一起清掉,那不只影響跳板,
+到下次重開機之前防火牆都是空的。
+
 ### Tailscale
 
 控制平面在 `192.200.0.0/24`、logging 在 `199.165.136.0/24`,兩段都是種子路由。而且被擋的**不只校網**,家用線路上一樣:
