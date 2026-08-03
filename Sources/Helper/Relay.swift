@@ -363,6 +363,28 @@ enum Relay {
         }
         args += ["--daemon", "--pidfile", pidPath]
 
+        // 先單獨試一次 SSH。
+        //
+        // sshuttle 會 daemonize,ssh 的錯誤跟著子行程的 stderr 一起消失 ——
+        // 失敗時 run() 拿回來的是**空字串**,log 只會寫「sshuttle 沒有起來:」
+        // 後面什麼都沒有。實際踩到的例子:跳板主機重建之後 host key 換了,
+        // `StrictHostKeyChecking=accept-new` 正確地拒絕連線,但那句
+        // `Host key verification failed` 從來沒有出現在任何地方。
+        //
+        // 多花兩秒換一句看得懂的錯誤,值得。
+        var probeArgs = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+                         "-o", "StrictHostKeyChecking=accept-new"]
+        if let key = sshKey { probeArgs += ["-i", key] }
+        probeArgs += [sshTarget, "true"]
+        let probe = run("/usr/bin/ssh", probeArgs, timeout: 20)
+        if probe.status != 0 {
+            let why = probe.out.split(separator: "\n")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty && !$0.hasPrefix("Warning: Permanently added") }
+                .last ?? "沒有錯誤訊息"
+            return "連不上跳板主機 \(sshTarget):\(why)"
+        }
+
         let result = run(sshuttle, args, timeout: 60)
 
         // 等 pidfile 出現,不要用固定秒數。路由多的時候(補完 DERP 大約 95 條)
