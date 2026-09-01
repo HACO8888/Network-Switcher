@@ -252,7 +252,8 @@ if [[ -z "$WG_NAMES" ]]; then
 elif ! command -v warp-cli >/dev/null 2>&1; then
 	item; log_warn "沒有 warp-cli,跳過 WireGuard 排除檢查"
 else
-	IP_LIST="$(warp-cli tunnel ip list 2>/dev/null | tr '[:upper:]' '[:lower:]')"
+	# 逗號包起來再比,跟上面跳板那節同一招 —— 純子字串會讓 1.2.3.4/32 命中 21.2.3.4/32。
+	IP_LIST=",$(warp-cli tunnel ip list 2>/dev/null | awk 'NR>1 {print tolower($1)}' | paste -sd, -),"
 	while IFS= read -r name; do
 		[[ -z "$name" ]] && continue
 		REMOTE="$(scutil --nc show "$name" 2>/dev/null | sed -n 's/^ *RemoteAddress : //p')"
@@ -260,15 +261,27 @@ else
 			item; log_info "${name}:端點 ${REMOTE:-讀不到},略過"
 			continue
 		fi
-		HOST="${REMOTE%:*}"; HOST="${HOST#[}"; HOST="${HOST%]}"
+		# 跟 VPNEndpoints.stripPort 同一套規則:純 IPv6 冒號很多,不能拿最後一個冒號切。
+		if [[ "$REMOTE" == \[*\]* ]]; then
+			HOST="${REMOTE#[}"; HOST="${HOST%%]*}"
+		elif [[ "$REMOTE" == *:* && "${REMOTE//[^:]/}" == ":" ]]; then
+			HOST="${REMOTE%:*}"
+		else
+			HOST="$REMOTE"
+		fi
 		# 主機名就解析;解不到的話 helper 那邊也會跳過,這裡同樣不判錯。
 		if [[ "$HOST" =~ ^[0-9.]+$ || "$HOST" == *:* ]]; then IPS="$HOST"
-		else IPS="$(dscacheutil -q host -a name "$HOST" 2>/dev/null | sed -n 's/^ip_address: //p')"; fi
+		else IPS="$(dscacheutil -q host -a name "$HOST" 2>/dev/null | sed -n 's/^ip_address: //p; s/^ipv6_address: //p')"; fi
+		if [[ -z "$IPS" ]]; then
+			item; log_info "${name}:端點 ${HOST} 解析不到,略過(helper 那邊也會跳過)"
+			continue
+		fi
 		for ip in $IPS; do
-			if [[ "$IP_LIST" == *"${ip}/32"* || "$IP_LIST" == *"${ip}/128"* ]]; then
+			if [[ "$IP_LIST" == *",${ip}/32,"* || "$IP_LIST" == *",${ip}/128,"* ]]; then
 				item; log_success "${name}:端點 ${_CLI_BLUE}${ip}${_CLI_NC} 已排除"
 			else
 				item; log_error "${name}:端點 ${_CLI_BLUE}${ip}${_CLI_NC} 不在 WARP 排除清單"
+				item; log_info "helper 每分鐘會自動補;沒補上就看 /var/log/networkswitcher-helper.log"
 			fi
 		done
 		STATE="$(scutil --nc status "$name" 2>/dev/null | head -1)"
@@ -277,6 +290,7 @@ else
 		# 不必碰鑰匙圈。第一筆(GatewayAddress 等於自己)是隧道本身的位址,跳過。
 		# 對端主機不一定都開著,所以最多試三個,任一個回應就算通。
 		TARGETS="$(scutil --nc status "$name" 2>/dev/null | awk '
+			/^ *[0-9]+ : <dictionary>/ {d=""; g=""}
 			/DestinationAddress :/ {d=$3}
 			/GatewayAddress :/ {g=$3}
 			/SubnetMask : 255.255.255.255/ { if (d != "" && d != g) print d; d=""; g="" }
