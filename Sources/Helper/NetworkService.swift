@@ -164,6 +164,24 @@ enum NetworkService {
 
     // MARK: - 共用
 
+    /// 介面旗標決定它算不算「這台真的有網路」的證據。
+    ///
+    /// point-to-point(utun、ppp)不算。2026-09-01 15:49 到 19:32 的 log:
+    ///
+    ///     !! 三條路徑都解不出網路服務(預設路由=無 介面=utun4,utun9)
+    ///     有預設路由卻解不出網路服務(第 4/5 次)
+    ///     ──── helper 啟動 ────
+    ///
+    /// 當時 Wi-Fi 沒有位址,只有 WireGuard 的 utun 還持有 10.9.0.8。它被算成「有網路」,
+    /// 於是「根本沒網路」被判成「helper 壞了」,五次之後自我退出,四小時內重複三次。
+    /// 沒壞任何東西,但把一段安靜的離線期變成一連串假警報。
+    ///
+    /// PPPoE 的 ppp0 也是 point-to-point,但它有預設路由,`route != nil` 那一半照樣算數,
+    /// 自癒不受影響。
+    static func countsAsLive(flags: Int32) -> Bool {
+        flags & IFF_UP != 0 && flags & IFF_LOOPBACK == 0 && flags & IFF_POINTOPOINT == 0
+    }
+
     /// 目前帶著可用位址的介面(不含 loopback 與 link-local)。
     ///
     /// 這是唯一一個不依賴 configd、也不依賴 fork 子行程的訊號,所以拿它來判斷
@@ -176,9 +194,7 @@ enum NetworkService {
         var found: Set<String> = []
         for entry in sequence(first: first, next: { $0.pointee.ifa_next }) {
             let flags = Int32(entry.pointee.ifa_flags)
-            guard flags & IFF_UP != 0, flags & IFF_LOOPBACK == 0,
-                  let sa = entry.pointee.ifa_addr
-            else { continue }
+            guard countsAsLive(flags: flags), let sa = entry.pointee.ifa_addr else { continue }
 
             let name = String(cString: entry.pointee.ifa_name)
             switch Int32(sa.pointee.sa_family) {

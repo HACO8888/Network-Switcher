@@ -130,4 +130,10 @@ check("incomplete round keeps add", incompleteStep.add == stepFull.add)
 check("incomplete round keeps ledger entry still present in current", incompleteStep.ledger.ranges.contains("3.3.3.3/32"))
 check("incomplete round does not resurrect entry gone from current", !incompleteStep.ledger.ranges.contains("4.4.4.4/32"))
 
+print("NetworkService.countsAsLive")
+check("up ethernet counts", NetworkService.countsAsLive(flags: IFF_UP | IFF_RUNNING | IFF_BROADCAST))
+check("loopback never counts", !NetworkService.countsAsLive(flags: IFF_UP | IFF_LOOPBACK))
+check("down does not count", !NetworkService.countsAsLive(flags: IFF_BROADCAST))
+check("point-to-point (utun/ppp) does not count", !NetworkService.countsAsLive(flags: IFF_UP | IFF_RUNNING | IFF_POINTOPOINT))
+
 finish()
