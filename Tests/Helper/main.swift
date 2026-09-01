@@ -14,4 +14,15 @@ func finish() -> Never {
 
 check("sanity", 1 + 1 == 2)
 
+print("CIDR")
+check("v4 host implies /32", Prefix("192.0.2.10")?.normalized == "192.0.2.10/32")
+check("v4 overlap inside", Prefix("192.200.0.0/24")!.overlaps(Prefix("192.200.0.117/32")!))
+check("v4 overlap symmetric", Prefix("192.200.0.117/32")!.overlaps(Prefix("192.200.0.0/24")!))
+check("v4 no overlap", !Prefix("192.200.0.0/24")!.overlaps(Prefix("192.200.1.0/24")!))
+check("v6 host implies /128", Prefix("2606:b740:49::1")?.normalized == "2606:b740:49::1/128")
+check("v6 overlap", Prefix("2606:b740:49::/48")!.overlaps(Prefix("2606:b740:49:1::5/128")!))
+check("v4 vs v6 never overlap", !Prefix("10.0.0.0/8")!.overlaps(Prefix("fd00::/8")!))
+check("garbage is nil", Prefix("Multiple endpoints") == nil)
+check("bad mask is nil", Prefix("10.0.0.0/33") == nil)
+
 finish()
