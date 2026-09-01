@@ -294,6 +294,9 @@ DNSMode.startWatching {
         // 換網路是最需要重新判斷的時刻。不強制重測 —— 清單上已知的網路
         // 直接套用,才不會每次插拔網路線都先卡好幾秒的偵測。
         RelayAuto.evaluate(reason: "網路變更")
+        // VPN 上下線也會走到這裡 —— 新建的 WireGuard 設定第一次連線前就該被排除,
+        // 不然它的第一次握手會被包進 WARP。
+        WARP.reconcile(reason: "網路變更")
     }
 }
 
@@ -319,6 +322,8 @@ Thread.detachNewThread {
         // 跳板在跑卻沒導走流量 —— 那是 pf 被別人蓋掉了,不是它死了,
         // 所以 supervise() 看不出來(行程還在)。
         RelayAuto.repairRedirectIfBroken()
+        // WARP 排除清單每分鐘對一次。沒有差異時只讀不寫,不會打擾 WARP。
+        WARP.reconcile(reason: "定期自檢")
     }
 }
 
