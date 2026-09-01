@@ -115,6 +115,13 @@ REQUIRED_EXCLUDE_HOSTS=(
 	log.tailscale.com
 	api.tailscale.com
 )
+# 反過來:這兩段**必須不在**排除清單裡,理由就是上面那段註解。
+#
+# 光靠「沒把它們列進 REQUIRED_EXCLUDES」是不夠的 —— 那只表示這支腳本不要求它們,
+# 不表示沒有別人加進去。helper 那邊有硬性防護會丟掉跟跳板路由重疊的網段
+# (WARP.desired 的 blocked),但那道防護哪天被改壞了,症狀是「Tailscale 登入被 reset」,
+# 沒有人會聯想到排除清單。所以這裡明著驗一次。
+FORBIDDEN_EXCLUDES=(192.200.0.0/24 199.165.136.0/24)
 
 echo ""
 print_divider "$_CLI_PURPLE" "WARP 分流驗證"
@@ -227,6 +234,19 @@ else
 			# 消費者版直接 warp-cli tunnel ip add-range / tunnel host add 就好。
 		fi
 
+		# 逗號包起來再比,跟跳板那節同一招 —— 純子字串會讓 192.200.0.0/24
+		# 命中 192.0.0.0/24 之類的鄰居(預設清單裡真的有 192.0.0.0/24)。
+		EXCLUDED_IPS=",$(warp-cli tunnel ip list 2>/dev/null |
+			awk 'NR>1 {print tolower($1)}' | paste -sd, -),"
+		for net in "${FORBIDDEN_EXCLUDES[@]}"; do
+			if [[ "$EXCLUDED_IPS" == *",${net},"* ]]; then
+				item; log_error "排除清單含 ${_CLI_BLUE}${net}${_CLI_NC} — 那段要交給 sshuttle 導"
+				item; log_info "WARP 的排除是路由切割,會蓋掉 sshuttle 的 pf 重導,控制平面會斷"
+			else
+				item; log_success "排除清單不含 ${_CLI_BLUE}${net}${_CLI_NC} ${_CLI_GRAY}(交給 sshuttle)${_CLI_NC}"
+			fi
+		done
+
 		# 只認 Fallback domains 那一段。整份比對的話,把 ts.net 誤加到
 		# Split Tunnels 的網域排除清單也會過關 —— 那是完全不同的設定。
 		FALLBACK_BLOCK="$(printf '%s\n' "$SETTINGS" |
@@ -234,7 +254,11 @@ else
 		if [[ "$FALLBACK_BLOCK" == *"ts.net"* ]]; then
 			item; log_success "Local Domain Fallback 含 ${_CLI_BLUE}ts.net${_CLI_NC}"
 		else
-			item; log_error "Local Domain Fallback 缺 ${_CLI_BLUE}ts.net → 100.100.100.100${_CLI_NC}"
+			# 這裡只登記網域,不是指定伺服器 —— 消費者版的 Local Domain Fallback
+			# 就只收網域,意思是「這個網域不要問 WARP,落回系統解析器」。
+			# 寫成 `ts.net → 100.100.100.100` 會讓人以為要在 WARP 填一台伺服器,
+			# 然後跑去 /etc/resolver 手寫一份,跟 Tailscale 自己的管理打架。
+			item; log_error "Local Domain Fallback 缺 ${_CLI_BLUE}ts.net${_CLI_NC}(只登記網域,解析交回系統,由 Tailscale 的 100.100.100.100 回答)"
 		fi
 	fi
 fi
