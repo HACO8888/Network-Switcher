@@ -10,7 +10,7 @@ Tailscale 的控制平面與 DERP 一起被擋。這個專案處理的就是這�
 | **自動判斷** | 偵測這個網路擋不擋 Tailscale,擋就開跳板、不擋就關。判斷連同閘道 MAC 記起來,換回同一個網路立刻套用 |
 | **加密 DNS** | 自架網域的 DoH。公開供應商的名字都在黑名單上,自架的不可能在一份人工維護的清單裡 |
 | **SSH 跳板** | 只導被擋的目的地,其餘直連。Tailscale 的基礎設施(含 88 個 DERP 節點)自動納入 |
-| **跟 WARP 共存** | 一般流量走 WARP,指定流量走自己的跳板 |
+| **跟 WARP 共存** | 一般流量走 WARP,跳板與每一條 WireGuard 隧道直連。排除清單由 helper 自動維護 |
 
 需要 macOS 14 以上、一台能 SSH 的主機當跳板,以及一個自己的網域。
 
@@ -193,18 +193,29 @@ $ tailscale status
 
 ### 跟 Cloudflare WARP 共存
 
-WARP 當預設出口、Tailscale 控制平面與指定目的地走自家跳板,兩件事要對齊才成立。
+WARP 當預設出口、Tailscale 控制平面與指定目的地走自家跳板、每一條 WireGuard 隧道直連自己的端點。
+三件事要對齊才成立,而要動的都在 WARP 那邊的排除清單。
 
-跳板這邊只導清單上的目的地,其餘直連,所以本來就不會跟 WARP 搶流量。要動的是 WARP 那邊。
+**消費者版(`warp-cli registration show` → `Account type: Free`)由 helper 自動維護**,不必手動設:
 
-**改哪裡取決於帳號型態** —— 用 `warp-cli registration show` 看:
-
-| `Account type` | 怎麼改 |
+| helper 會加的 | 從哪來 |
 |---|---|
-| `Free`(消費者版) | 本機直接下 `warp-cli tunnel ip add-range` / `tunnel host add` / `dns fallback add` |
-| `Team`(Zero Trust) | 本機一律回 `Invalid account type`,`warp-cli settings` 每條都標 `(network policy)` —— 只能在後台的 Device settings 設 |
+| 每一條 VPN 設定的端點 `/32` | `scutil --nc show <名稱>` 的 `RemoteAddress`。新增一條 WireGuard 設定,一分鐘內就被排除 |
+| 跳板主機 `/32` | `config.sh` |
+| `fd7a:115c:a1e0::/48`、`2606:B740:49::/48`、`2606:B740:1::/48` | Tailscale 的 IPv6 段 |
+| `controlplane` · `login` · `log` · `api` `.tailscale.com` | 網域排除 |
+| `ts.net` | Local Domain Fallback(消費者版只收網域,落到系統解析器,Tailscale 自己有 ts.net 的 scoped resolver) |
 
-Team 版還有一個坑:加完排除規則 WARP 會自己斷線(`Reason: Settings Changed`),要手動重連。
+只動自己加的:helper 加過的項目記在 `/Library/Application Support/Network Switcher/warp-excludes.txt`,
+移除時只移除記過、而且已經不需要的。WARP 預設的 RFC1918、`100.64.0.0/10` 與你自己加的東西一律不碰。
+改完設定 WARP 有時會斷線(`Reason: Settings Changed`),有時不會 —— helper 記下改前的狀態,原本連著就重連。
+
+**為什麼端點非排除不可:** WARP 一連上,`route -n get <WireGuard 端點>` 就回 WARP 的 utun,
+隧道被包在 WARP 裡,實測 100% 掉包;端點以 `/32` 排除之後路由回到實體介面,隧道立刻恢復,一般流量仍走 WARP。
+跟「跳板主機必須排除,否則 SSH 被包進 WARP」是同一件事。Surfshark 的端點是 `Multiple endpoints`,拿不到,不處理。
+
+**Team 版(Zero Trust)** 本機一律回 `Invalid account type`,helper 會在 log 提示一次然後跳過;
+下面那張表得在後台的 Device settings 手動設。
 
 **Split Tunnels → Exclude(IP)**
 
@@ -232,9 +243,9 @@ Team 版還有一個坑:加完排除規則 WARP 會自己斷線(`Reason: Setting
 **原則:同一個網段不要讓 WARP 和 sshuttle 都想接手。** IPv6 那兩條要排除是因為
 sshuttle 這邊只送 IPv4 路由,沒人跟它搶。
 
-**Exclude(網域)**:`controlplane` · `login` · `log` · `api` `.tailscale.com`
+**Exclude(網域)**(消費者版由 helper 加):`controlplane` · `login` · `log` · `api` `.tailscale.com`
 
-**Local Domain Fallback**:`ts.net` → `100.100.100.100`
+**Local Domain Fallback**(消費者版由 helper 加):`ts.net` → `100.100.100.100`
 
 三個容易踩的地方:
 
