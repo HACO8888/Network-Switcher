@@ -84,8 +84,8 @@ enum WARP {
     /// 回傳期望集合,以及因為兩條硬規則被丟掉的項目(呼叫端要 log)。
     static func desired(endpoints: [VPNEndpoint], relayHost: String,
                         relayRoutes: [String]) -> (set: WARPSet, dropped: [String]) {
-        var set = WARPSet(ranges: Set(tailscaleRanges), hosts: Set(tailscaleHosts),
-                          fallbacks: Set(fallbackDomains))
+        var set = WARPSet(ranges: Set(tailscaleRanges.compactMap { Prefix($0)?.normalized }),
+                          hosts: Set(tailscaleHosts), fallbacks: Set(fallbackDomains))
         var dropped: [String] = []
         let blocked = relayRoutes.compactMap(Prefix.init) + resolverGuard.compactMap(Prefix.init)
 
@@ -117,5 +117,127 @@ enum WARP {
             hosts: ledger.hosts.subtracting(desired.hosts).intersection(current.hosts),
             fallbacks: ledger.fallbacks.subtracting(desired.fallbacks).intersection(current.fallbacks))
         return (add, remove, desired)
+    }
+
+    // MARK: - 記帳:只移除自己加過的
+
+    /// 一行一項:`range <cidr>` / `host <name>` / `fallback <domain>`。
+    static func encodeLedger(_ set: WARPSet) -> String {
+        var lines = ["# helper 加進 WARP 排除清單的項目。只有這裡列的會被 helper 移除。"]
+        lines += set.ranges.sorted().map { "range \($0)" }
+        lines += set.hosts.sorted().map { "host \($0)" }
+        lines += set.fallbacks.sorted().map { "fallback \($0)" }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    static func decodeLedger(_ text: String) -> WARPSet {
+        var set = WARPSet()
+        for raw in text.split(separator: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty, !line.hasPrefix("#") else { continue }
+            let parts = line.split(separator: " ", maxSplits: 1).map(String.init)
+            guard parts.count == 2 else { continue }
+            switch parts[0] {
+            case "range": set.ranges.insert(parts[1])
+            case "host": set.hosts.insert(parts[1])
+            case "fallback": set.fallbacks.insert(parts[1])
+            default: continue
+            }
+        }
+        return set
+    }
+
+    private static func readLedger() -> WARPSet {
+        decodeLedger((try? String(contentsOfFile: ledgerPath, encoding: .utf8)) ?? "")
+    }
+
+    private static func writeLedger(_ set: WARPSet) {
+        try? FileManager.default.createDirectory(atPath: Relay.stateDir, withIntermediateDirectories: true)
+        try? encodeLedger(set).write(toFile: ledgerPath, atomically: true, encoding: .utf8)
+    }
+
+    // MARK: - 調和
+
+    /// 只 log 一次的事:Team 帳號、Include 模式。每分鐘重複同一句只會淹掉別的訊息。
+    private nonisolated(unsafe) static var warnedOnce: Set<String> = []
+    private static func warnOnce(_ key: String, _ message: String) {
+        guard !warnedOnce.contains(key) else { return }
+        warnedOnce.insert(key)
+        Log.write(message)
+    }
+
+    static func reconcile(reason: String) {
+        guard FileManager.default.isExecutableFile(atPath: cli) else { return }
+
+        // 先決條件。任何一個讀不到就不動 —— 不是「不確定,先加加看」。
+        let registration = run(cli, ["--accept-tos", "registration", "show"], timeout: 15)
+        guard let account = parseAccountType(registration.out) else {
+            Log.write("\(reason):讀不到 WARP 註冊狀態,排除清單不動")
+            return
+        }
+        guard account == "Free" else {
+            warnOnce("team", "WARP 帳號是 \(account),本機 warp-cli 改不動排除清單;請照 README 在 Zero Trust 後台設")
+            return
+        }
+        let settings = run(cli, ["--accept-tos", "settings"], timeout: 15)
+        guard let exclude = parseIsExcludeMode(settings.out) else {
+            Log.write("\(reason):讀不到 WARP split tunnel 模式,排除清單不動")
+            return
+        }
+        guard exclude else {
+            warnOnce("include", "WARP 是 Include 模式,add-range 的語意相反,helper 不碰它")
+            return
+        }
+
+        // 現況。三個清單任何一個讀失敗就整輪放棄,免得對一半的資料算差集。
+        let ipList = run(cli, ["--accept-tos", "tunnel", "ip", "list"], timeout: 15)
+        let hostList = run(cli, ["--accept-tos", "tunnel", "host", "list"], timeout: 15)
+        let fbList = run(cli, ["--accept-tos", "dns", "fallback", "list"], timeout: 15)
+        guard ipList.status == 0, hostList.status == 0, fbList.status == 0 else {
+            Log.write("\(reason):warp-cli 清單讀取失敗,排除清單不動")
+            return
+        }
+        // warp-cli 印的網段可能沒帶前綴長度或用不同寫法;統一成 normalized 再比。
+        let current = WARPSet(
+            ranges: Set(parseListSection(ipList.out).map { Prefix($0)?.normalized ?? $0 }),
+            hosts: parseListSection(hostList.out),
+            fallbacks: parseListSection(fbList.out))
+
+        let (want, dropped) = desired(endpoints: VPNEndpoints.discover(),
+                                      relayHost: Relay.relayHostIP,
+                                      relayRoutes: Relay.routes())
+        for d in dropped { warnOnce("drop:\(d)", "\(d) 跟跳板路由或 WARP 解析器重疊,不加進 WARP 排除") }
+
+        let step = plan(desired: want, current: current, ledger: readLedger())
+        if step.add.isEmpty && step.remove.isEmpty {
+            // 沒變更也要把「採用」寫進帳,否則原本就存在的項目永遠管不到。
+            writeLedger(step.ledger)
+            return
+        }
+
+        // 改設定前記下連線狀態。改完 WARP 有時斷、有時不斷(同一天兩種都遇過),
+        // 所以原本連著的一律 connect —— 對已連線的 WARP 它是無害的。
+        let wasConnected = parseConnected(run(cli, ["--accept-tos", "status"], timeout: 15).out) ?? false
+
+        var failed = false
+        func apply(_ args: [String], _ label: String) {
+            let r = run(cli, ["--accept-tos"] + args, timeout: 20)
+            if r.status == 0 { Log.write("WARP 排除清單:\(label)") }
+            else { failed = true; Log.write("WARP 排除清單:\(label) 失敗 — \(r.out.prefix(120))") }
+        }
+        for r in step.add.ranges.sorted() { apply(["tunnel", "ip", "add-range", r], "加 \(r)") }
+        for h in step.add.hosts.sorted() { apply(["tunnel", "host", "add", h], "加主機 \(h)") }
+        for f in step.add.fallbacks.sorted() { apply(["dns", "fallback", "add", f], "加 fallback \(f)") }
+        for r in step.remove.ranges.sorted() { apply(["tunnel", "ip", "remove-range", r], "移除 \(r)") }
+        for h in step.remove.hosts.sorted() { apply(["tunnel", "host", "remove", h], "移除主機 \(h)") }
+        for f in step.remove.fallbacks.sorted() { apply(["dns", "fallback", "remove", f], "移除 fallback \(f)") }
+
+        // 有任何一條失敗就不更新帳:下一輪會再試,而且不會把「以為加了」記成「加了」。
+        if !failed { writeLedger(step.ledger) }
+
+        if wasConnected {
+            let r = run(cli, ["--accept-tos", "connect"], timeout: 20)
+            Log.write(r.status == 0 ? "WARP 設定改過,已重新連線" : "WARP 重新連線失敗 — \(r.out.prefix(120))")
+        }
     }
 }

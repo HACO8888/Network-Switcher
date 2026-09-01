@@ -107,4 +107,12 @@ check("adopts pre-existing desired entry into ledger", p.ledger.ranges.contains(
 check("ledger drops removed entry", !p.ledger.ranges.contains("192.0.2.99/32"))
 check("ledger equals desired after apply", p.ledger == desired)
 
+print("WARP ledger")
+let l = WARPSet(ranges: ["203.0.113.10/32"], hosts: ["login.tailscale.com"], fallbacks: ["ts.net"])
+let text = WARP.encodeLedger(l)
+check("ledger roundtrip", WARP.decodeLedger(text) == l)
+check("ledger ignores comments and blanks",
+      WARP.decodeLedger("# 註解\n\nrange 203.0.113.10/32\n") == WARPSet(ranges: ["203.0.113.10/32"]))
+check("ledger ignores unknown kinds", WARP.decodeLedger("bogus x\n") == WARPSet())
+
 finish()
