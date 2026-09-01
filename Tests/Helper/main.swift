@@ -58,4 +58,53 @@ check("dscacheutil parse v6 + dedupe", VPNEndpoints.parseDscacheutil("name: x\ni
 check("dscacheutil empty means unresolved", VPNEndpoints.parseDscacheutil("") == [])
 check("resolve passes IP literal through", VPNEndpoints.resolve("198.51.100.7") == ["198.51.100.7"])
 
+print("WARP parsers")
+check("account type", WARP.parseAccountType("Account type: Free\nID: x") == "Free")
+check("account type missing", WARP.parseAccountType("nothing") == nil)
+check("exclude mode", WARP.parseIsExcludeMode("(user set)\tExclude mode, with hosts/ips:\n  10.0.0.0/8") == true)
+check("include mode", WARP.parseIsExcludeMode("(user set)\tInclude mode, with hosts/ips:\n") == false)
+check("mode unknown", WARP.parseIsExcludeMode("") == nil)
+check("connected", WARP.parseConnected("Status update: Connected\nNetwork: healthy") == true)
+check("disconnected", WARP.parseConnected("Status update: Disconnected\nReason: Settings Changed") == false)
+check("status unknown", WARP.parseConnected("garbage") == nil)
+check("list section strips tags",
+      WARP.parseListSection("Excluded routes:\n  10.0.0.0/8\n  100.64.0.0/10 (CLI exclude)\n")
+        == ["10.0.0.0/8", "100.64.0.0/10"])
+check("host list", WARP.parseListSection("Excluded hosts:\n  login.tailscale.com (CLI exclude)\n") == ["login.tailscale.com"])
+
+print("WARP desired")
+let eps = [
+    VPNEndpoint(service: "OFFICE 2", host: "198.51.100.20", addresses: ["198.51.100.20"]),
+    VPNEndpoint(service: "Full Tunnel", host: "198.51.100.20", addresses: ["198.51.100.20"]),
+    VPNEndpoint(service: "SITE1", host: "vpn.example.com", addresses: []),
+    VPNEndpoint(service: "Bad", host: "192.200.0.5", addresses: ["192.200.0.5"]),
+]
+let d = WARP.desired(endpoints: eps, relayHost: "203.0.113.10",
+                     relayRoutes: ["192.200.0.0/24", "199.165.136.0/24"])
+check("endpoint /32 present once", d.set.ranges.contains("198.51.100.20/32"))
+check("relay host /32 present", d.set.ranges.contains("203.0.113.10/32"))
+check("tailscale v6 ranges present", d.set.ranges.isSuperset(of: WARP.tailscaleRanges))
+check("tailscale hosts present", d.set.hosts == Set(WARP.tailscaleHosts))
+check("fallback ts.net present", d.set.fallbacks == ["ts.net"])
+check("overlapping relay route dropped", !d.set.ranges.contains("192.200.0.5/32"))
+check("dropped is reported", d.dropped == ["192.200.0.5/32"])
+check("unresolved host contributes nothing", d.set.ranges.count == WARP.tailscaleRanges.count + 2)
+check("empty relay host adds nothing", WARP.desired(endpoints: [], relayHost: "", relayRoutes: []).set.ranges
+        == Set(WARP.tailscaleRanges))
+check("resolver guard blocks cloudflare-dns",
+      WARP.desired(endpoints: [VPNEndpoint(service: "x", host: "162.159.36.1", addresses: ["162.159.36.1"])],
+                   relayHost: "", relayRoutes: []).dropped == ["162.159.36.1/32"])
+
+print("WARP plan")
+let desired = WARPSet(ranges: ["198.51.100.20/32", "203.0.113.10/32"], hosts: ["login.tailscale.com"], fallbacks: ["ts.net"])
+let current = WARPSet(ranges: ["10.0.0.0/8", "203.0.113.10/32", "192.0.2.99/32"], hosts: [], fallbacks: ["corp"])
+let ledger  = WARPSet(ranges: ["192.0.2.99/32"], hosts: [], fallbacks: [])
+let p = WARP.plan(desired: desired, current: current, ledger: ledger)
+check("adds what is missing", p.add.ranges == ["198.51.100.20/32"] && p.add.hosts == ["login.tailscale.com"] && p.add.fallbacks == ["ts.net"])
+check("removes only ledgered stale entries", p.remove.ranges == ["192.0.2.99/32"] && p.remove.hosts.isEmpty && p.remove.fallbacks.isEmpty)
+check("never removes foreign entries", !p.remove.ranges.contains("10.0.0.0/8"))
+check("adopts pre-existing desired entry into ledger", p.ledger.ranges.contains("203.0.113.10/32"))
+check("ledger drops removed entry", !p.ledger.ranges.contains("192.0.2.99/32"))
+check("ledger equals desired after apply", p.ledger == desired)
+
 finish()

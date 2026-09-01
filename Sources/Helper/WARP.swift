@@ -1,0 +1,121 @@
+// Sources/Helper/WARP.swift
+// 讓 Cloudflare WARP 的排除清單跟得上這台機器的其他隧道。
+//
+// WARP 是預設出口。任何**不該**走它的東西 —— 跳板主機的 SSH、每一條 WireGuard 的端點、
+// Tailscale 的 IPv6 段與登入主機 —— 都得在它的 split tunnel 排除,否則會變成隧道套隧道:
+// 輕則慢,重則像 WireGuard 那樣直接 100% 掉包(2026-09-02 實測)。
+//
+// 這裡做的是「調和」不是「設定」:每分鐘讀現況、算差集、只補缺的、只移自己加過的。
+// 使用者或 WARP 預設放進去的東西(RFC1918、100.64/10)一概不碰、也不記帳 ——
+// 記了就會在哪天「不再需要」時被誤刪。
+//
+// 兩條硬規則,理由都寫在 README「跟 Cloudflare WARP 共存」:
+//   1. 跟跳板路由重疊的網段不加。WARP 的排除是用路由切割實作的,
+//      會把 sshuttle 的 pf 重導蓋掉 —— IPv4 控制平面就是這樣壞過。
+//   2. WARP 自己的解析器不加。導走它的 DNS,WARP 會永遠卡在 Connectivity check failed。
+
+import Foundation
+
+struct WARPSet: Equatable {
+    var ranges: Set<String> = []
+    var hosts: Set<String> = []
+    var fallbacks: Set<String> = []
+
+    var isEmpty: Bool { ranges.isEmpty && hosts.isEmpty && fallbacks.isEmpty }
+}
+
+enum WARP {
+    static let cli = "/usr/local/bin/warp-cli"
+    static let ledgerPath = "\(Relay.stateDir)/warp-excludes.txt"
+
+    /// Tailscale 的 IPv6:sshuttle 只送 IPv4 路由,這幾段沒人跟它搶,排除是安全的。
+    static let tailscaleRanges = ["fd7a:115c:a1e0::/48", "2606:b740:49::/48", "2606:b740:1::/48"]
+    static let tailscaleHosts = ["controlplane.tailscale.com", "login.tailscale.com",
+                                 "log.tailscale.com", "api.tailscale.com"]
+    /// 消費者版的 fallback 只收網域,沒有「指到哪台」—— 落到系統解析器,
+    /// 而 Tailscale 起來時系統本來就有 ts.net → 100.100.100.100 的 scoped resolver。
+    static let fallbackDomains = ["ts.net"]
+    /// WARP 的 DoH 解析器。見檔頭第 2 條。
+    static let resolverGuard = ["162.159.36.1/32", "162.159.46.1/32",
+                                "2606:4700:4700::1111/128", "2606:4700:4700::1001/128"]
+
+    // MARK: - 解析 warp-cli 的輸出
+
+    static func parseAccountType(_ registrationShow: String) -> String? {
+        value(after: "Account type:", in: registrationShow)
+    }
+
+    /// `warp-cli settings` 有一行 `Exclude mode, with hosts/ips:` 或 `Include mode, ...`。
+    /// Include 模式下 add-range 的語意整個相反(變成「只走 WARP 的清單」),所以必須分辨。
+    static func parseIsExcludeMode(_ settings: String) -> Bool? {
+        if settings.contains("Exclude mode") { return true }
+        if settings.contains("Include mode") { return false }
+        return nil
+    }
+
+    static func parseConnected(_ status: String) -> Bool? {
+        guard let s = value(after: "Status update:", in: status) else { return nil }
+        return s.hasPrefix("Connected")
+    }
+
+    /// `tunnel ip list` / `tunnel host list` / `dns fallback list` 都是「一行標題、之後每行縮排一項」,
+    /// CLI 加的會帶 ` (CLI exclude)`。
+    static func parseListSection(_ output: String) -> Set<String> {
+        var out: Set<String> = []
+        for line in output.split(separator: "\n") {
+            guard line.hasPrefix(" ") || line.hasPrefix("\t") else { continue }
+            var item = line.trimmingCharacters(in: .whitespaces)
+            if let paren = item.range(of: " (") { item = String(item[..<paren.lowerBound]) }
+            if !item.isEmpty { out.insert(item) }
+        }
+        return out
+    }
+
+    private static func value(after key: String, in text: String) -> String? {
+        for line in text.split(separator: "\n") where line.contains(key) {
+            let v = line.replacingOccurrences(of: key, with: "").trimmingCharacters(in: .whitespaces)
+            if !v.isEmpty { return v }
+        }
+        return nil
+    }
+
+    // MARK: - 期望集合
+
+    /// 回傳期望集合,以及因為兩條硬規則被丟掉的項目(呼叫端要 log)。
+    static func desired(endpoints: [VPNEndpoint], relayHost: String,
+                        relayRoutes: [String]) -> (set: WARPSet, dropped: [String]) {
+        var set = WARPSet(ranges: Set(tailscaleRanges), hosts: Set(tailscaleHosts),
+                          fallbacks: Set(fallbackDomains))
+        var dropped: [String] = []
+        let blocked = relayRoutes.compactMap(Prefix.init) + resolverGuard.compactMap(Prefix.init)
+
+        var candidates = endpoints.flatMap(\.addresses)
+        if !relayHost.isEmpty { candidates.append(relayHost) }
+        for text in candidates {
+            guard let p = Prefix(text) else { continue }
+            if blocked.contains(where: { $0.overlaps(p) }) {
+                dropped.append(p.normalized)
+            } else {
+                set.ranges.insert(p.normalized)
+            }
+        }
+        return (set, dropped)
+    }
+
+    // MARK: - 差集
+
+    /// add    = 期望有、現況沒有
+    /// remove = 記帳上有、期望已經沒有、而且現況還在(別對不存在的東西下 remove)
+    /// ledger = 執行完之後該記住的:就是期望集合本身(包含原本就在、這次「採用」的)
+    static func plan(desired: WARPSet, current: WARPSet, ledger: WARPSet)
+        -> (add: WARPSet, remove: WARPSet, ledger: WARPSet) {
+        let add = WARPSet(ranges: desired.ranges.subtracting(current.ranges),
+                          hosts: desired.hosts.subtracting(current.hosts),
+                          fallbacks: desired.fallbacks.subtracting(current.fallbacks))
+        let remove = WARPSet(
+            ranges: ledger.ranges.subtracting(desired.ranges).intersection(current.ranges),
+            hosts: ledger.hosts.subtracting(desired.hosts).intersection(current.hosts),
+            fallbacks: ledger.fallbacks.subtracting(desired.fallbacks).intersection(current.fallbacks))
+        return (add, remove, desired)
+    }
+}
