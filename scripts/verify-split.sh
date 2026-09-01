@@ -271,19 +271,28 @@ else
 				item; log_error "${name}:端點 ${_CLI_BLUE}${ip}${_CLI_NC} 不在 WARP 排除清單"
 			fi
 		done
-		# 連著的隧道:拿指向它 utun 的 /32 路由當目標 ping 一次。AllowedIPs 在鑰匙圈裡讀不到,
-		# 但路由表上指向該 utun 的 host route 就是它們。
 		STATE="$(scutil --nc status "$name" 2>/dev/null | head -1)"
 		[[ "$STATE" == "Connected" ]] || continue
-		UTUN="$(scutil --nc show "$name" 2>/dev/null | sed -n 's/.*InterfaceName : //p' | head -1)"
-		[[ -z "$UTUN" ]] && UTUN="$(ifconfig -l | tr ' ' '\n' | grep utun | tail -1)"
-		TARGET="$(netstat -rn -f inet | awk -v u="$UTUN" '$NF==u && $1 ~ /\/32$/ {sub(/\/32$/,"",$1); print $1; exit}')"
-		if [[ -z "$TARGET" ]]; then
-			item; log_info "${name}:已連線,但路由表上沒有 /32 目標可測"
-		elif ping -c 2 -W 2000 "$TARGET" >/dev/null 2>&1; then
-			item; log_success "${name}:經 ${UTUN} 到 ${_CLI_BLUE}${TARGET}${_CLI_NC} 通"
+		# 目標從 scutil --nc status 的 AdditionalRoutes 拿 —— 那就是這條設定的 AllowedIPs,
+		# 不必碰鑰匙圈。第一筆(GatewayAddress 等於自己)是隧道本身的位址,跳過。
+		# 對端主機不一定都開著,所以最多試三個,任一個回應就算通。
+		TARGETS="$(scutil --nc status "$name" 2>/dev/null | awk '
+			/DestinationAddress :/ {d=$3}
+			/GatewayAddress :/ {g=$3}
+			/SubnetMask : 255.255.255.255/ { if (d != "" && d != g) print d; d=""; g="" }
+		' | head -3)"
+		if [[ -z "$TARGETS" ]]; then
+			item; log_info "${name}:已連線,但 AllowedIPs 裡沒有 /32 主機可測"
+			continue
+		fi
+		REACHED=""
+		for t in $TARGETS; do
+			if ping -c 1 -W 1500 "$t" >/dev/null 2>&1; then REACHED="$t"; break; fi
+		done
+		if [[ -n "$REACHED" ]]; then
+			item; log_success "${name}:隧道內 ${_CLI_BLUE}${REACHED}${_CLI_NC} 有回應"
 		else
-			item; log_error "${name}:經 ${UTUN} 到 ${_CLI_BLUE}${TARGET}${_CLI_NC} 不通(WARP 開著時通常是端點沒排除)"
+			item; log_error "${name}:隧道內主機都沒回應(試了:$(echo $TARGETS | tr '\n' ' '))— WARP 開著時通常是端點沒排除"
 		fi
 	done <<<"$WG_NAMES"
 fi
