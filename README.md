@@ -200,14 +200,16 @@ WARP 當預設出口、Tailscale 控制平面與指定目的地走自家跳板�
 
 | helper 會加的 | 從哪來 |
 |---|---|
-| 每一條 VPN 設定的端點 `/32` | `scutil --nc show <名稱>` 的 `RemoteAddress`。新增一條 WireGuard 設定,一分鐘內就被排除 |
+| 每一條 VPN 設定的端點 `/32`(IPv6 端點是 `/128`) | `scutil --nc show <名稱>` 的 `RemoteAddress`。新增一條 WireGuard 設定,一分鐘內就被排除 |
 | 跳板主機 `/32` | `config.sh` |
 | `fd7a:115c:a1e0::/48`、`2606:B740:49::/48`、`2606:B740:1::/48` | Tailscale 的 IPv6 段 |
 | `controlplane` · `login` · `log` · `api` `.tailscale.com` | 網域排除 |
-| `ts.net` | Local Domain Fallback(消費者版只收網域,落到系統解析器,Tailscale 自己有 ts.net 的 scoped resolver) |
+| `ts.net` | Local Domain Fallback(消費者版只登記網域;解析落到系統解析器,由 Tailscale 自己的 `100.100.100.100` 回答) |
 
 只動自己加的:helper 加過的項目記在 `/Library/Application Support/Network Switcher/warp-excludes.txt`,
-移除時只移除記過、而且已經不需要的。WARP 預設的 RFC1918、`100.64.0.0/10` 與你自己加的東西一律不碰。
+移除時只移除記過、而且已經不需要的。WARP 預設的 RFC1918、`100.64.0.0/10` 與你自己加的東西一律不碰 ——
+但有個例外:你手動加的項目若剛好就是 helper 想要的那一條,它會被「採用」進記帳(否則原本就存在的排除永遠管不到),
+日後那條不再需要時,helper 就會連同自己加的一起移除。不想被動到的,別跟表上的項目重複。
 改完設定 WARP 有時會斷線(`Reason: Settings Changed`),有時不會 —— helper 記下改前的狀態,原本連著就重連。
 
 **為什麼端點非排除不可:** WARP 一連上,`route -n get <WireGuard 端點>` 就回 WARP 的 utun,
@@ -245,7 +247,7 @@ sshuttle 這邊只送 IPv4 路由,沒人跟它搶。
 
 **Exclude(網域)**(消費者版由 helper 加):`controlplane` · `login` · `log` · `api` `.tailscale.com`
 
-**Local Domain Fallback**(消費者版由 helper 加):`ts.net` → `100.100.100.100`
+**Local Domain Fallback**(消費者版由 helper 加):`ts.net`(只登記網域,不是指定伺服器 —— 意思是「這個網域不要問 WARP」,解析落回系統解析器,由 Tailscale 自己的 `100.100.100.100` 回答)
 
 三個容易踩的地方:
 
