@@ -5,7 +5,9 @@
 import Foundation
 
 struct Prefix: Equatable {
-    /// 位址的位元,v4 佔 32 位、v6 佔 128 位,都放進 16 bytes 方便比對。
+    /// 位址的位元。v4 是 4 bytes (in_addr)、v6 是 16 bytes (in6_addr)。
+    /// 不同長度也安全:overlaps() 先檢查 isV6 == other.isV6,所以陣列只會跟同家族的比對,
+    /// prefixBits() 走訪 b.count 而不是假設固定長度。
     private let bytes: [UInt8]
     let length: Int
     let isV6: Bool
