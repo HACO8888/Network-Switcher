@@ -115,4 +115,19 @@ check("ledger ignores comments and blanks",
       WARP.decodeLedger("# 註解\n\nrange 203.0.113.10/32\n") == WARPSet(ranges: ["203.0.113.10/32"]))
 check("ledger ignores unknown kinds", WARP.decodeLedger("bogus x\n") == WARPSet())
 
+print("WARP incomplete")
+let stepFull = (add: WARPSet(ranges: ["1.1.1.1/32"]), remove: WARPSet(ranges: ["2.2.2.2/32"]),
+                 ledger: WARPSet(ranges: ["1.1.1.1/32", "2.2.2.2/32"]))
+let completeStep = WARP.applyIncomplete(stepFull, incomplete: false, ledger: WARPSet(), current: WARPSet())
+check("complete round leaves step unchanged",
+      completeStep.add == stepFull.add && completeStep.remove == stepFull.remove && completeStep.ledger == stepFull.ledger)
+
+let ledgerHas = WARPSet(ranges: ["3.3.3.3/32", "4.4.4.4/32"])
+let currentHas = WARPSet(ranges: ["3.3.3.3/32"])  // 4.4.4.4 已經不在現況,不該被復活
+let incompleteStep = WARP.applyIncomplete(stepFull, incomplete: true, ledger: ledgerHas, current: currentHas)
+check("incomplete round empties remove", incompleteStep.remove.isEmpty)
+check("incomplete round keeps add", incompleteStep.add == stepFull.add)
+check("incomplete round keeps ledger entry still present in current", incompleteStep.ledger.ranges.contains("3.3.3.3/32"))
+check("incomplete round does not resurrect entry gone from current", !incompleteStep.ledger.ranges.contains("4.4.4.4/32"))
+
 finish()

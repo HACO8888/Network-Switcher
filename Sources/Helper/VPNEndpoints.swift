@@ -69,11 +69,16 @@ enum VPNEndpoints {
     }
 
     /// 跑指令、解析、解主機名。任何一步讀不到就跳過那一條並留 log,不影響其他設定。
-    static func discover() -> [VPNEndpoint] {
+    ///
+    /// 回傳 nil 代表「scutil 這輪就是問不到」,跟「問到了、沒有 VPN 設定」的 `[]` 是兩件事 ——
+    /// 呼叫端(WARP.reconcile)得分得清楚,因為只有後者能拿來當「這個端點不用排除了」的證據去刪清單。
+    /// 把兩者混成同一個 `[]`,一次暫時的 scutil 失敗就會讓所有端點的排除被當場撤掉,
+    /// 而那正好是 WARP 把路由搶走、最需要排除還留著的時候。
+    static func discover() -> [VPNEndpoint]? {
         let list = run("/usr/sbin/scutil", ["--nc", "list"], timeout: 10)
         guard list.status == 0 else {
             Log.write("scutil --nc list 失敗:\(list.out.prefix(200))")
-            return []
+            return nil
         }
         var out: [VPNEndpoint] = []
         for name in parseServiceNames(list.out) {
