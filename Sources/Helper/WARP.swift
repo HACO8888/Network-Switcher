@@ -32,6 +32,10 @@ struct WARPSet: Equatable {
         WARPSet(ranges: ranges.intersection(other.ranges), hosts: hosts.intersection(other.hosts),
                 fallbacks: fallbacks.intersection(other.fallbacks))
     }
+    func subtracting(_ other: WARPSet) -> WARPSet {
+        WARPSet(ranges: ranges.subtracting(other.ranges), hosts: hosts.subtracting(other.hosts),
+                fallbacks: fallbacks.subtracting(other.fallbacks))
+    }
 }
 
 enum WARP {
@@ -40,6 +44,14 @@ enum WARP {
 
     /// Tailscale 的 IPv6:sshuttle 只送 IPv4 路由,這幾段沒人跟它搶,排除是安全的。
     static let tailscaleRanges = ["fd7a:115c:a1e0::/48", "2606:b740:49::/48", "2606:b740:1::/48"]
+    /// 主機排除**故意**不過「跟跳板路由重疊就丟掉」那道防護,雖然
+    /// `controlplane.tailscale.com` 正好解在 `192.200.0.0/24` 裡面。
+    ///
+    /// 兩者不是同一種東西:`tunnel host add` 是**照名字**排除的,WARP 不會為它
+    /// 切一組 `/32` 路由出來,所以不會蓋掉 sshuttle 的 pf 重導 —— 那道防護要防的是
+    /// `add-range` 的路由切割(見檔頭第 1 條)。而且這四條正是 README 從第一天起
+    /// 就要求手動加的東西。真把它們送進 range 防護,四條會被一次丟光,
+    /// 等於把這節功能整個關掉。
     static let tailscaleHosts = ["controlplane.tailscale.com", "login.tailscale.com",
                                  "log.tailscale.com", "api.tailscale.com"]
     /// 消費者版的 fallback 只收網域,沒有「指到哪台」—— 落到系統解析器,
@@ -92,15 +104,19 @@ enum WARP {
     // MARK: - 期望集合
 
     /// 回傳期望集合,以及因為兩條硬規則被丟掉的項目(呼叫端要 log)。
-    static func desired(endpoints: [VPNEndpoint], relayHost: String,
+    ///
+    /// `relayAddresses` 收的是**已經解析好的 IP**,不是主機名。跳板可以用主機名設定
+    /// (`config.sh` 的 `RELAY_HOST` 不保證是 IP),而 Prefix() 對主機名回 nil ——
+    /// 原本直接把 relayHost 丟進來的寫法會靜默跳過它,跳板的 SSH 於是被包進 WARP,
+    /// 更糟的是下一輪 desired 少了那條、ledger 裡卻記著,就變成一次**刪除**。
+    static func desired(endpoints: [VPNEndpoint], relayAddresses: [String],
                         relayRoutes: [String]) -> (set: WARPSet, dropped: [String]) {
         var set = WARPSet(ranges: Set(tailscaleRanges.compactMap { Prefix($0)?.normalized }),
                           hosts: Set(tailscaleHosts), fallbacks: Set(fallbackDomains))
         var dropped: [String] = []
         let blocked = relayRoutes.compactMap(Prefix.init) + resolverGuard.compactMap(Prefix.init)
 
-        var candidates = endpoints.flatMap(\.addresses)
-        if !relayHost.isEmpty { candidates.append(relayHost) }
+        let candidates = endpoints.flatMap(\.addresses) + relayAddresses
         for text in candidates {
             guard let p = Prefix(text) else { continue }
             if blocked.contains(where: { $0.overlaps(p) }) {
@@ -110,6 +126,26 @@ enum WARP {
             }
         }
         return (set, dropped)
+    }
+
+    /// 這一輪的前提資訊夠不夠完整。不夠就只加不刪(理由見 applyIncomplete)。
+    ///
+    /// 抽成純函式是因為它是整段調和裡**最危險**的一個判斷:回錯 false,
+    /// 一次暫時的讀取失敗就會把還在用的排除項目刪掉,而那正好是 WARP 搶走路由、
+    /// 最需要排除還留著的時候。純函式才測得到每一條分支。
+    ///
+    /// - `discovered == nil`:scutil 這輪問不到,跟「問到了、沒有 VPN 設定」(`[]`)不同。
+    ///   後者是完整的,零條 VPN 設定加上解得到的跳板就是完整的一輪。
+    /// - 任何一條端點解不出位址:那一條這輪缺席,不能拿來當「不再需要」的證據。
+    /// - `relayHost` 空:relay.conf 讀不到(600 root-only,或還沒設)。
+    /// - `relayHost` 有、`relayAddresses` 空:主機名這輪解不出來 —— 同樣是缺席,不是消失。
+    static func isIncomplete(discovered: [VPNEndpoint]?, relayHost: String,
+                             relayAddresses: [String]) -> Bool {
+        guard let discovered else { return true }
+        if discovered.contains(where: { $0.addresses.isEmpty }) { return true }
+        if relayHost.isEmpty { return true }
+        if relayAddresses.isEmpty { return true }
+        return false
     }
 
     // MARK: - 差集
@@ -145,6 +181,25 @@ enum WARP {
         result.remove = WARPSet()
         result.ledger = result.ledger.union(ledger.intersection(current))
         return result
+    }
+
+    /// 把「理想的帳」修正成「實際落地的帳」。
+    ///
+    /// 原本是「有任何一條 warp-cli 失敗就整份不寫」。那條規則對**暫時**的失敗是對的,
+    /// 對**永久**的失敗是災難:只要有一項 warp-cli 永遠拒絕(打錯字的網段、
+    /// 某個版本不收的寫法),帳就從此再也寫不進去 —— 其他所有項目的「採用」與「退場」
+    /// 全部凍結,而且完全看不出來,因為 helper 每分鐘照跑、什麼都沒說。
+    ///
+    /// 改成逐項記帳:
+    /// - `ideal`(= plan 算出來、必要時經 applyIncomplete 調和過的 ledger)是基準,
+    ///   它已經包含「本來就在、這次採用」的項目 —— 那是不能丟的,丟了就永遠管不到。
+    /// - 加失敗的不記:沒真的加成功就別宣稱擁有它,下一輪 desired 還在、現況還是沒有,
+    ///   自然會再試一次。
+    /// - 刪失敗的要留著:它還在現況裡,帳上不留就變成一條「自己加的、卻再也認不出來」
+    ///   的孤兒,永遠清不掉。留著下一輪就會再刪一次。
+    static func ledgerAfterApply(ideal: WARPSet, failedAdds: WARPSet,
+                                 failedRemoves: WARPSet, ledgerRead: WARPSet) -> WARPSet {
+        ideal.subtracting(failedAdds).union(failedRemoves.intersection(ledgerRead))
     }
 
     // MARK: - 記帳:只移除自己加過的
@@ -186,21 +241,26 @@ enum WARP {
 
     // MARK: - 調和
 
-    /// 只 log 一次的事:Team 帳號、Include 模式、讀不到前提條件。每分鐘重複同一句只會淹掉別的訊息。
-    /// 「讀不到」那幾把 key(`unreadable:*`)在讀成功時會被 reconcile 移除,讓訊息在復原之後還能再響一次。
-    private nonisolated(unsafe) static var warnedOnce: Set<String> = []
-    private static func warnOnce(_ key: String, _ message: String) {
-        guard !warnedOnce.contains(key) else { return }
-        warnedOnce.insert(key)
-        Log.write(message)
-    }
+    /// 「讀不到前提條件」那三把 key 的重播間隔:每壓 60 次再響一次。
+    ///
+    /// 自檢是 60 秒一輪,所以大約一小時一次。這三條跟 Team 帳號 / Include 模式不同 ——
+    /// 那兩種是「本來就不該由 helper 管」,講一次就夠;讀不到卻是**壞掉**:
+    /// reconcile 從那一刻起什麼都不做,排除清單停止維護,而外表跟「一切正常」一模一樣。
+    /// 只講一次的話,這種安靜的長期停擺在 log 裡只留一行,幾小時後就被輪替掉了。
+    private static let unreadableReplay = 60
 
     /// 自我檢查執行緒跟網路變化 callback 都會叫 reconcile(),沒有這把鎖兩輪疊在一起
     /// 會對 warp-cli 下重複的 add/remove,還可能各自觸發一次 connect。
     private static let gate = NSLock()
 
     static func reconcile(reason: String) {
-        gate.lock()
+        // 拿不到就直接走人,不排隊。已經有一輪在跑,代表該做的事正在被做,
+        // 這一輪正確的動作是什麼都不做 —— 下一次自檢只有 60 秒之遙。
+        //
+        // 排隊(lock())是不行的:網路變化的 callback 跑在 dispatch 的執行緒上,
+        // 而一輪 reconcile 要打十幾次 warp-cli,每次逾時 15–20 秒。網路一抖動
+        // 連串 callback 就會一個個卡在這裡,把 thread pool 佔滿。
+        guard gate.try() else { return }
         defer { gate.unlock() }
 
         guard FileManager.default.isExecutableFile(atPath: cli) else { return }
@@ -208,22 +268,24 @@ enum WARP {
         // 先決條件。任何一個讀不到就不動 —— 不是「不確定,先加加看」。
         let registration = run(cli, ["--accept-tos", "registration", "show"], timeout: 15)
         guard let account = parseAccountType(registration.out) else {
-            warnOnce("unreadable:registration", "\(reason):讀不到 WARP 註冊狀態,排除清單不動")
+            WarnOnce.fire("unreadable:registration", "\(reason):讀不到 WARP 註冊狀態,排除清單不動",
+                          every: unreadableReplay)
             return
         }
-        warnedOnce.remove("unreadable:registration")
+        WarnOnce.clear("unreadable:registration")
         guard account == "Free" else {
-            warnOnce("team", "WARP 帳號是 \(account),本機 warp-cli 改不動排除清單;請照 README 在 Zero Trust 後台設")
+            WarnOnce.fire("team", "WARP 帳號是 \(account),本機 warp-cli 改不動排除清單;請照 README 在 Zero Trust 後台設")
             return
         }
         let settings = run(cli, ["--accept-tos", "settings"], timeout: 15)
         guard let exclude = parseIsExcludeMode(settings.out) else {
-            warnOnce("unreadable:mode", "\(reason):讀不到 WARP split tunnel 模式,排除清單不動")
+            WarnOnce.fire("unreadable:mode", "\(reason):讀不到 WARP split tunnel 模式,排除清單不動",
+                          every: unreadableReplay)
             return
         }
-        warnedOnce.remove("unreadable:mode")
+        WarnOnce.clear("unreadable:mode")
         guard exclude else {
-            warnOnce("include", "WARP 是 Include 模式,add-range 的語意相反,helper 不碰它")
+            WarnOnce.fire("include", "WARP 是 Include 模式,add-range 的語意相反,helper 不碰它")
             return
         }
 
@@ -232,10 +294,11 @@ enum WARP {
         let hostList = run(cli, ["--accept-tos", "tunnel", "host", "list"], timeout: 15)
         let fbList = run(cli, ["--accept-tos", "dns", "fallback", "list"], timeout: 15)
         guard ipList.status == 0, hostList.status == 0, fbList.status == 0 else {
-            warnOnce("unreadable:lists", "\(reason):warp-cli 清單讀取失敗,排除清單不動")
+            WarnOnce.fire("unreadable:lists", "\(reason):warp-cli 清單讀取失敗,排除清單不動",
+                          every: unreadableReplay)
             return
         }
-        warnedOnce.remove("unreadable:lists")
+        WarnOnce.clear("unreadable:lists")
         // warp-cli 印的網段可能沒帶前綴長度或用不同寫法;統一成 normalized 再比。
         let current = WARPSet(
             ranges: Set(parseListSection(ipList.out).map { Prefix($0)?.normalized ?? $0 }),
@@ -247,25 +310,43 @@ enum WARP {
         // 加是安全的(下一輪會重算),刪不是:刪掉端點排除等於把它包回 WARP,
         // 而那正是本來要防的事。設定真的被刪掉時 list 仍會成功,移除照常發生。
         let discovered = VPNEndpoints.discover()
+        // 跳板主機不保證是 IP —— config.sh 的 RELAY_HOST 可以寫主機名。
+        // 走同一支 resolve():IP 直接原樣過,主機名才問 dscacheutil(有逾時)。
         let relayHost = Relay.relayHostIP
-        let incomplete = discovered == nil
-            || (discovered ?? []).contains { $0.addresses.isEmpty }
-            || relayHost.isEmpty
-        let (want, dropped) = desired(endpoints: discovered ?? [], relayHost: relayHost, relayRoutes: Relay.routes())
-        for d in dropped { warnOnce("drop:\(d)", "\(d) 跟跳板路由或 WARP 解析器重疊,不加進 WARP 排除") }
+        let relayAddresses = relayHost.isEmpty ? [] : VPNEndpoints.resolve(relayHost)
+        if !relayHost.isEmpty, relayAddresses.isEmpty {
+            WarnOnce.fire("relay:unresolved:\(relayHost)",
+                          "跳板主機 \(relayHost) 解析不到,這輪不動排除清單裡的它")
+        } else {
+            WarnOnce.clear("relay:unresolved:\(relayHost)")
+        }
+        let incomplete = isIncomplete(discovered: discovered, relayHost: relayHost,
+                                      relayAddresses: relayAddresses)
+        let (want, dropped) = desired(endpoints: discovered ?? [], relayAddresses: relayAddresses,
+                                      relayRoutes: Relay.routes())
+        for d in dropped { WarnOnce.fire("drop:\(d)", "\(d) 跟跳板路由或 WARP 解析器重疊,不加進 WARP 排除") }
 
         let ledgerRead = readLedger()
         var step = plan(desired: want, current: current, ledger: ledgerRead)
         if incomplete {
             // 只在真的會刪東西時才提,不然這句話會跟著「這輪本來就沒事做」每分鐘一起吵。
-            if !step.remove.isEmpty { Log.write("\(reason):端點資訊不完整,這輪只加不刪") }
+            // 就算真的會刪,Surfshark 這種**永遠**不完整的設定也會讓它每分鐘響一次 ——
+            // 所以再包一層 warn-once,完整的那一輪清掉鍵,狀況再發生時還響得出來。
+            if !step.remove.isEmpty {
+                WarnOnce.fire("incomplete", "\(reason):端點資訊不完整,這輪只加不刪")
+            }
             step = applyIncomplete(step, incomplete: incomplete, ledger: ledgerRead, current: current)
+        } else {
+            WarnOnce.clear("incomplete")
         }
 
         if step.add.isEmpty && step.remove.isEmpty {
             // 沒變更也要把「採用」寫進帳,否則原本就存在的項目永遠管不到。
             // 但 ledger 沒變就別重寫檔案 —— 這是每分鐘都會跑的路徑。
             if step.ledger != ledgerRead { writeLedger(step.ledger) }
+            // 這輪沒有任何項目要動,代表上一輪失敗過的項目要嘛成功了、要嘛已經不需要,
+            // 抑制計數該歸零,不然它哪天又回來又失敗,就再也不會有第一聲。
+            WarnOnce.retain(prefix: "apply:", keys: [])
             return
         }
 
@@ -275,23 +356,71 @@ enum WARP {
         if connected == nil { Log.write("\(reason):讀不到 WARP 連線狀態,改完設定不會自動重連") }
         let wasConnected = connected ?? false
 
-        var failed = false
-        func apply(_ args: [String], _ label: String) {
+        // 逐項記成功或失敗。整輪一個 bool 是不夠的 —— 見 ledgerAfterApply 的註解:
+        // 一條永遠失敗的項目會把整份帳凍結。
+        var failedAdds = WARPSet()
+        var failedRemoves = WARPSet()
+        var anySucceeded = false
+        var attempted: Set<String> = []
+
+        /// 回傳成功與否。`item` 是這一項在 warn-once 裡的身分,失敗訊息靠它避免每分鐘重播。
+        func apply(_ args: [String], _ label: String, _ item: String) -> Bool {
+            let key = "apply:\(item)"
+            attempted.insert(key)
             let r = run(cli, ["--accept-tos"] + args, timeout: 20)
-            if r.status == 0 { Log.write("WARP 排除清單:\(label)") }
-            else { failed = true; Log.write("WARP 排除清單:\(label) 失敗 — \(r.out.prefix(120))") }
+            if r.status == 0 {
+                Log.write("WARP 排除清單:\(label)")
+                WarnOnce.clear(key)
+                anySucceeded = true
+                return true
+            }
+            WarnOnce.fire(key, "WARP 排除清單:\(label) 失敗 — \(r.out.prefix(120))")
+            return false
         }
-        for r in step.add.ranges.sorted() { apply(["tunnel", "ip", "add-range", r], "加 \(r)") }
-        for h in step.add.hosts.sorted() { apply(["tunnel", "host", "add", h], "加主機 \(h)") }
-        for f in step.add.fallbacks.sorted() { apply(["dns", "fallback", "add", f], "加 fallback \(f)") }
-        for r in step.remove.ranges.sorted() { apply(["tunnel", "ip", "remove-range", r], "移除 \(r)") }
-        for h in step.remove.hosts.sorted() { apply(["tunnel", "host", "remove", h], "移除主機 \(h)") }
-        for f in step.remove.fallbacks.sorted() { apply(["dns", "fallback", "remove", f], "移除 fallback \(f)") }
 
-        // 有任何一條失敗就不更新帳:下一輪會再試,而且不會把「以為加了」記成「加了」。
-        if !failed, step.ledger != ledgerRead { writeLedger(step.ledger) }
+        for r in step.add.ranges.sorted() {
+            if !apply(["tunnel", "ip", "add-range", r], "加 \(r)", "add:range:\(r)") {
+                failedAdds.ranges.insert(r)
+            }
+        }
+        for h in step.add.hosts.sorted() {
+            if !apply(["tunnel", "host", "add", h], "加主機 \(h)", "add:host:\(h)") {
+                failedAdds.hosts.insert(h)
+            }
+        }
+        for f in step.add.fallbacks.sorted() {
+            if !apply(["dns", "fallback", "add", f], "加 fallback \(f)", "add:fallback:\(f)") {
+                failedAdds.fallbacks.insert(f)
+            }
+        }
+        for r in step.remove.ranges.sorted() {
+            if !apply(["tunnel", "ip", "remove-range", r], "移除 \(r)", "remove:range:\(r)") {
+                failedRemoves.ranges.insert(r)
+            }
+        }
+        for h in step.remove.hosts.sorted() {
+            if !apply(["tunnel", "host", "remove", h], "移除主機 \(h)", "remove:host:\(h)") {
+                failedRemoves.hosts.insert(h)
+            }
+        }
+        for f in step.remove.fallbacks.sorted() {
+            if !apply(["dns", "fallback", "remove", f], "移除 fallback \(f)", "remove:fallback:\(f)") {
+                failedRemoves.fallbacks.insert(f)
+            }
+        }
+        // 這輪沒再嘗試的項目,抑制計數歸零 —— 它已經成功或已經不需要了。
+        WarnOnce.retain(prefix: "apply:", keys: attempted)
 
-        if wasConnected {
+        // 記「實際落地的」,不是「本來想要的」。失敗的那一項留在帳外(加)或帳內(刪),
+        // 下一輪自然會再試一次,而其他項目的採用與退場不被它拖住。
+        let landed = ledgerAfterApply(ideal: step.ledger, failedAdds: failedAdds,
+                                      failedRemoves: failedRemoves, ledgerRead: ledgerRead)
+        if landed != ledgerRead { writeLedger(landed) }
+
+        // 全部都失敗就不要重連。connect 對已連線的 WARP 無害,但「無害」的前提是
+        // 偶爾才做 —— 一條永遠被拒絕的項目會讓這裡變成每分鐘重連一次,
+        // 而 WARP 每次重連都會短暫斷流。沒有任何設定真的改到,就沒有東西需要復原。
+        if wasConnected, anySucceeded {
             let r = run(cli, ["--accept-tos", "connect"], timeout: 20)
             Log.write(r.status == 0 ? "WARP 設定改過,已重新連線" : "WARP 重新連線失敗 — \(r.out.prefix(120))")
         }

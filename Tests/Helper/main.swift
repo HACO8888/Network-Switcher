@@ -79,7 +79,7 @@ let eps = [
     VPNEndpoint(service: "SITE1", host: "vpn.example.com", addresses: []),
     VPNEndpoint(service: "Bad", host: "192.200.0.5", addresses: ["192.200.0.5"]),
 ]
-let d = WARP.desired(endpoints: eps, relayHost: "203.0.113.10",
+let d = WARP.desired(endpoints: eps, relayAddresses: ["203.0.113.10"],
                      relayRoutes: ["192.200.0.0/24", "199.165.136.0/24"])
 check("endpoint /32 present once", d.set.ranges.contains("198.51.100.20/32"))
 check("relay host /32 present", d.set.ranges.contains("203.0.113.10/32"))
@@ -89,11 +89,34 @@ check("fallback ts.net present", d.set.fallbacks == ["ts.net"])
 check("overlapping relay route dropped", !d.set.ranges.contains("192.200.0.5/32"))
 check("dropped is reported", d.dropped == ["192.200.0.5/32"])
 check("unresolved host contributes nothing", d.set.ranges.count == WARP.tailscaleRanges.count + 2)
-check("empty relay host adds nothing", WARP.desired(endpoints: [], relayHost: "", relayRoutes: []).set.ranges
+check("empty relay host adds nothing", WARP.desired(endpoints: [], relayAddresses: [], relayRoutes: []).set.ranges
         == Set(WARP.tailscaleRanges))
 check("resolver guard blocks cloudflare-dns",
       WARP.desired(endpoints: [VPNEndpoint(service: "x", host: "162.159.36.1", addresses: ["162.159.36.1"])],
-                   relayHost: "", relayRoutes: []).dropped == ["162.159.36.1/32"])
+                   relayAddresses: [], relayRoutes: []).dropped == ["162.159.36.1/32"])
+// 跳板寫成主機名時,呼叫端先解析,可能是好幾個 IP —— 每一個都要排除,
+// 漏掉的那個就是 SSH 被包進 WARP 的那個。
+check("resolved relay hostname contributes every address",
+      WARP.desired(endpoints: [], relayAddresses: ["203.0.113.10", "203.0.113.11"], relayRoutes: []).set.ranges
+        == Set(WARP.tailscaleRanges).union(["203.0.113.10/32", "203.0.113.11/32"]))
+
+print("WARP isIncomplete")
+let okEndpoint = [VPNEndpoint(service: "OFFICE 2", host: "198.51.100.20", addresses: ["198.51.100.20"])]
+check("nil discovery is incomplete",
+      WARP.isIncomplete(discovered: nil, relayHost: "203.0.113.10", relayAddresses: ["203.0.113.10"]))
+check("endpoint with no addresses is incomplete",
+      WARP.isIncomplete(discovered: [VPNEndpoint(service: "SITE1", host: "vpn.example.com", addresses: [])],
+                        relayHost: "203.0.113.10", relayAddresses: ["203.0.113.10"]))
+check("relay host set but unresolved is incomplete",
+      WARP.isIncomplete(discovered: okEndpoint, relayHost: "relay.example.com", relayAddresses: []))
+check("empty relay host is incomplete",
+      WARP.isIncomplete(discovered: okEndpoint, relayHost: "", relayAddresses: []))
+check("all good is complete",
+      !WARP.isIncomplete(discovered: okEndpoint, relayHost: "203.0.113.10", relayAddresses: ["203.0.113.10"]))
+// 「一條 VPN 設定都沒有」是完整的一輪,不是讀失敗 —— 分不開的話,
+// 使用者刪掉最後一條 VPN 設定之後,它的排除就永遠留在 WARP 裡沒人清。
+check("zero VPN configs with a resolved relay is complete",
+      !WARP.isIncomplete(discovered: [], relayHost: "203.0.113.10", relayAddresses: ["203.0.113.10"]))
 
 print("WARP plan")
 let desired = WARPSet(ranges: ["198.51.100.20/32", "203.0.113.10/32"], hosts: ["login.tailscale.com"], fallbacks: ["ts.net"])
@@ -129,6 +152,61 @@ check("incomplete round empties remove", incompleteStep.remove.isEmpty)
 check("incomplete round keeps add", incompleteStep.add == stepFull.add)
 check("incomplete round keeps ledger entry still present in current", incompleteStep.ledger.ranges.contains("3.3.3.3/32"))
 check("incomplete round does not resurrect entry gone from current", !incompleteStep.ledger.ranges.contains("4.4.4.4/32"))
+
+print("WARP ledgerAfterApply")
+let ideal = WARPSet(ranges: ["1.1.1.1/32", "5.5.5.5/32"], hosts: ["login.tailscale.com"], fallbacks: ["ts.net"])
+let readBefore = WARPSet(ranges: ["2.2.2.2/32", "5.5.5.5/32"])
+check("all succeeded writes the ideal ledger",
+      WARP.ledgerAfterApply(ideal: ideal, failedAdds: WARPSet(), failedRemoves: WARPSet(),
+                            ledgerRead: readBefore) == ideal)
+// 加失敗的不能記帳,否則下一輪 desired 還在、現況還是沒有,plan 照樣會再加一次,
+// 但萬一它從 desired 消失,帳上那條就會變成一次「移除一個從來沒加成功的東西」。
+let afterFailedAdd = WARP.ledgerAfterApply(ideal: ideal, failedAdds: WARPSet(ranges: ["1.1.1.1/32"]),
+                                           failedRemoves: WARPSet(), ledgerRead: readBefore)
+check("failed add stays out of the ledger", !afterFailedAdd.ranges.contains("1.1.1.1/32"))
+check("failed add does not disturb the rest", afterFailedAdd.ranges.contains("5.5.5.5/32")
+        && afterFailedAdd.hosts == ideal.hosts && afterFailedAdd.fallbacks == ideal.fallbacks)
+// 刪失敗的要留在帳上:東西還在 WARP 那邊,帳上不留就再也認不出它是自己加的,永遠清不掉。
+let afterFailedRemove = WARP.ledgerAfterApply(ideal: ideal, failedAdds: WARPSet(),
+                                              failedRemoves: WARPSet(ranges: ["2.2.2.2/32"]),
+                                              ledgerRead: readBefore)
+check("failed remove stays in the ledger", afterFailedRemove.ranges.contains("2.2.2.2/32"))
+// 只留原本就在帳上的。沒記過的東西不管刪成功沒有都不該被寫進帳 —— 那是別人的東西。
+check("failed remove of a never-owned entry is not adopted",
+      !WARP.ledgerAfterApply(ideal: ideal, failedAdds: WARPSet(),
+                             failedRemoves: WARPSet(ranges: ["9.9.9.9/32"]),
+                             ledgerRead: readBefore).ranges.contains("9.9.9.9/32"))
+// 「本來就在、這次採用」的項目要留住:ideal 裡有它、又沒加失敗,所以它必須被寫進帳。
+// 少了這條,原本就存在的排除永遠管不到 —— 那正是 ledger 存在的理由。
+check("adopted entry survives a failing round",
+      WARP.ledgerAfterApply(ideal: ideal, failedAdds: WARPSet(ranges: ["1.1.1.1/32"]),
+                            failedRemoves: WARPSet(), ledgerRead: WARPSet()).ranges.contains("5.5.5.5/32"))
+
+print("WarnOnce")
+check("first fire writes", WarnOnce.fire("t:once", "x"))
+check("second fire is suppressed", !WarnOnce.fire("t:once", "x"))
+check("cleared key fires again", { WarnOnce.clear("t:once"); return WarnOnce.fire("t:once", "x") }())
+// every: N 是給「安靜的長期停擺」用的 —— 只講一次的話,幾小時後 log 輪替掉就沒有證據了。
+check("every: replays on the N-th suppressed call", {
+    WarnOnce.clear("t:every")
+    guard WarnOnce.fire("t:every", "x", every: 3) else { return false }
+    return !WarnOnce.fire("t:every", "x", every: 3)   // 壓 1
+        && !WarnOnce.fire("t:every", "x", every: 3)   // 壓 2
+        && WarnOnce.fire("t:every", "x", every: 3)    // 第 3 次再響
+        && !WarnOnce.fire("t:every", "x", every: 3)   // 響完重新計數
+}())
+check("retain drops keys outside the kept set", {
+    WarnOnce.clear("t:a"); WarnOnce.clear("t:b")
+    _ = WarnOnce.fire("t:a", "x"); _ = WarnOnce.fire("t:b", "x")
+    WarnOnce.retain(prefix: "t:", keys: ["t:a"])
+    return !WarnOnce.fire("t:a", "x") && WarnOnce.fire("t:b", "x")
+}())
+check("retain leaves other prefixes alone", {
+    WarnOnce.clear("other:c")
+    _ = WarnOnce.fire("other:c", "x")
+    WarnOnce.retain(prefix: "t:", keys: [])
+    return !WarnOnce.fire("other:c", "x")
+}())
 
 print("NetworkService.countsAsLive")
 check("up ethernet counts", NetworkService.countsAsLive(flags: IFF_UP | IFF_RUNNING | IFF_BROADCAST))

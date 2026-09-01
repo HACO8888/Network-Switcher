@@ -87,13 +87,24 @@ enum VPNEndpoints {
             if let provider = parseProvider(show.out),
                ignoredProviders.contains(where: { provider.hasPrefix($0) }) { continue }
             guard let remote = parseRemoteAddress(show.out) else { continue }
+            // 這兩句都是**常態**會成立的:Surfshark 永遠是 Multiple endpoints,
+            // 而主機名端點碰上對方 DNS 掛掉會連續好幾小時解不到。
+            // 每分鐘各喊一次會把 512 KB 的 log 全部填滿自己 —— 只講一次,
+            // 狀況解除時把鍵清掉,讓它下次再犯還能響。(見 WarnOnce.swift)
             if remote == "Multiple endpoints" {
-                Log.write("VPN 設定「\(name)」端點是 Multiple endpoints,無法排除,跳過")
+                WarnOnce.fire("vpn:multi:\(name)",
+                              "VPN 設定「\(name)」端點是 Multiple endpoints,無法排除,跳過")
                 continue
             }
+            WarnOnce.clear("vpn:multi:\(name)")
             let host = stripPort(remote)
             let addresses = resolve(host)
-            if addresses.isEmpty { Log.write("VPN 設定「\(name)」的端點 \(host) 解析不到,這輪不加進排除清單") }
+            if addresses.isEmpty {
+                WarnOnce.fire("vpn:unresolved:\(name)",
+                              "VPN 設定「\(name)」的端點 \(host) 解析不到,這輪不加進排除清單")
+            } else {
+                WarnOnce.clear("vpn:unresolved:\(name)")
+            }
             out.append(VPNEndpoint(service: name, host: host, addresses: addresses))
         }
         return out
