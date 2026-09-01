@@ -53,5 +53,9 @@ check("stripPort host", VPNEndpoints.stripPort("vpn.example.com:51820") == "vpn.
 check("stripPort bracketed v6", VPNEndpoints.stripPort("[2001:db8::1]:51820") == "2001:db8::1")
 check("stripPort bare v6 untouched", VPNEndpoints.stripPort("2001:db8::1") == "2001:db8::1")
 check("stripPort no port", VPNEndpoints.stripPort("198.51.100.20") == "198.51.100.20")
+check("dscacheutil parse v4", VPNEndpoints.parseDscacheutil("name: vpn.example.com\nip_address: 198.51.100.7\n") == ["198.51.100.7"])
+check("dscacheutil parse v6 + dedupe", VPNEndpoints.parseDscacheutil("name: x\nip_address: 198.51.100.7\nipv6_address: 2001:db8::7\nip_address: 198.51.100.7\n") == ["198.51.100.7", "2001:db8::7"])
+check("dscacheutil empty means unresolved", VPNEndpoints.parseDscacheutil("") == [])
+check("resolve passes IP literal through", VPNEndpoints.resolve("198.51.100.7") == ["198.51.100.7"])
 
 finish()

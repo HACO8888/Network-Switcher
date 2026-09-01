@@ -88,28 +88,33 @@ enum VPNEndpoints {
             }
             let host = stripPort(remote)
             let addresses = resolve(host)
-            if addresses.isEmpty { Log.write("VPN 設定「\(name)」的端點 \(host) 解析不到,先不動") }
+            if addresses.isEmpty { Log.write("VPN 設定「\(name)」的端點 \(host) 解析不到,這輪不加進排除清單") }
             out.append(VPNEndpoint(service: name, host: host, addresses: addresses))
         }
         return out
     }
 
     /// 是 IP 就原樣回;是主機名就問系統解析器。
+    ///
+    /// 不直接呼叫 getaddrinfo:它沒有逾時,而這裡最可能要解析的時刻正是 DNS 不健康的時候
+    /// (WARP 把路由搶走)。走 run() 就繼承了它的逾時 —— 卡住的子行程會被收掉,
+    /// helper 本身不會跟著卡死(理由見 Shell.swift 檔頭)。
     static func resolve(_ host: String) -> [String] {
         if Prefix(host) != nil { return [host] }
-        var hints = addrinfo()
-        hints.ai_socktype = SOCK_DGRAM
-        var res: UnsafeMutablePointer<addrinfo>?
-        guard getaddrinfo(host, nil, &hints, &res) == 0, let first = res else { return [] }
-        defer { freeaddrinfo(res) }
+        let r = run("/usr/bin/dscacheutil", ["-q", "host", "-a", "name", host], timeout: 10)
+        guard r.status == 0 else { return [] }
+        return parseDscacheutil(r.out)
+    }
+
+    /// `dscacheutil -q host` 的輸出:`name: ...` 一行,之後每個位址一行 `ip_address: x` 或 `ipv6_address: x`。
+    /// 查不到的名字輸出是空的、exit 0 —— 所以空輸出就是空陣列,不是錯誤。
+    static func parseDscacheutil(_ output: String) -> [String] {
         var found: [String] = []
-        for info in sequence(first: first, next: { $0.pointee.ai_next }) {
-            var buf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-            if getnameinfo(info.pointee.ai_addr, info.pointee.ai_addrlen,
-                           &buf, socklen_t(buf.count), nil, 0, NI_NUMERICHOST) == 0 {
-                let ip = String(cString: buf)
-                if !found.contains(ip) { found.append(ip) }
-            }
+        for line in output.split(separator: "\n") {
+            let parts = line.split(separator: ":", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard parts.count == 2, parts[0] == "ip_address" || parts[0] == "ipv6_address",
+                  !parts[1].isEmpty, !found.contains(parts[1]) else { continue }
+            found.append(parts[1])
         }
         return found
     }
