@@ -214,4 +214,10 @@ check("loopback never counts", !NetworkService.countsAsLive(flags: IFF_UP | IFF_
 check("down does not count", !NetworkService.countsAsLive(flags: IFF_BROADCAST))
 check("point-to-point (utun/ppp) does not count", !NetworkService.countsAsLive(flags: IFF_UP | IFF_RUNNING | IFF_POINTOPOINT))
 
+print("RelayAuto.verdict")
+check("both reachable = open", !RelayAuto.verdict(controlplaneOK: true, derpOK: true))
+check("controlplane reset = blocked", RelayAuto.verdict(controlplaneOK: false, derpOK: false))
+check("controlplane ok but DERP dead (WARP leak protection) = blocked", RelayAuto.verdict(controlplaneOK: true, derpOK: false))
+check("derp ok without controlplane still blocked", RelayAuto.verdict(controlplaneOK: false, derpOK: true))
+
 finish()

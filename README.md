@@ -106,6 +106,14 @@ sshuttle 的 SSH 一斷它就結束 —— 換網路、睡醒、伺服器打個�
 
 反過來,對照組**也**綁實體介面則會全面失效:WARP 連線時會擋掉實體介面上不在排除清單裡的流量,對照組必定失敗,自動判斷永遠停在「沒有網路」而什麼都不做。
 
+**控制平面通了還要再問一次 DERP。** WARP 連線時控制平面在它的排除清單上,實體介面出得去、探測回 200,
+自動判斷於是記成「沒有擋」把跳板關掉 —— 但 DERP 節點沒有一個被排除,tailscaled 從實體介面送出的
+DERP 與 STUN 全被 WARP 的防漏擋掉,`netcheck` 回 `UDP: false`、`Nearest DERP: unknown`,選單跳
+「Relay Server Unavailable / no-derp-connection」。WARP 一斷同一台立刻正常。所以探測分兩題:
+控制平面通不通、DERP(兩個不同區域的節點,任一回應即可)從實體介面出不出得去;任一題不通就開跳板。
+只放一個 DERP 節點會被那個節點自己的故障誤導 —— 2026-09-04 檀香山整區從跳板主機與 WARP 都連不到,
+那是上游的問題,Tailscale 只會對那一區警告,別的區域照常。
+
 ### 不要把 WARP 的解析器導進跳板
 
 症狀是 WARP 一直連不上,狀態列在 `Connecting` 與 `Unable — Connectivity check failed due to DNS Lookup Failed` 之間跳。

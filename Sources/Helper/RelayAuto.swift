@@ -16,8 +16,25 @@ enum RelayAuto {
     /// 釘選的判斷多久重測一次。
     private static let pinLifetime: TimeInterval = 24 * 60 * 60
 
-    /// 被 SNI 過濾的目標。控制平面通不通就代表這個網路擋不擋 Tailscale。
+    /// 被 SNI 過濾的目標。控制平面通不通是第一個問題,但**不是唯一的**問題 —— 見 derpProbeURLs。
     private static let probeURL = "https://controlplane.tailscale.com/key?v=138"
+    /// 資料平面的探測。控制平面通了不代表 Tailscale 能用:
+    ///
+    /// 2026-09-04 實測,WARP 連線時控制平面的探測回 200(它在 WARP 的排除清單上,
+    /// 所以實體介面出得去),自動判斷因此記成「沒有擋」、把跳板關掉 —— 而 DERP 節點
+    /// 沒有一個在排除清單上,tailscaled 走實體介面送出去的 DERP/STUN 全被 WARP 的
+    /// 防漏擋掉:`netcheck` UDP: false、Nearest DERP: unknown,選單跳
+    /// 「Relay Server Unavailable / no-derp-connection」。WARP 一斷,同一台立刻
+    /// UDP: true、pong 132ms。
+    ///
+    /// 所以要再問第二個問題:「DERP 從實體介面出得去嗎?」兩個節點取不同區域,
+    /// 任一個回 200 就算通;兩個都不通才算擋。只放一個的話,那個節點自己掛掉
+    /// (2026-09-04 檀香山整區從跳板主機與 WARP 都連不到)就會被誤判成網路擋人。
+    /// 誤判的代價不對稱:多開跳板只是多繞一段路,少開是整個資料平面死掉。
+    private static let derpProbeURLs = [
+        "https://derp20c.tailscale.com/derp/probe",
+        "https://derp10b.tailscale.com/derp/probe",
+    ]
     /// 對照組。這條也失敗就是根本沒網路,不是被擋 —— 兩者要分得開。
     private static let controlURL = "https://www.cloudflare.com/cdn-cgi/trace"
 
@@ -194,8 +211,25 @@ enum RelayAuto {
         // 探測問的是「tailscaled 那條路被擋了嗎」,所以綁實體介面。
         var probeArgs = ["-sS", "--max-time", "8", "-o", "/dev/null"]
         if !interface.isEmpty { probeArgs += ["--interface", interface] }
-        let probe = run("/usr/bin/curl", probeArgs + [probeURL])
-        return probe.status != 0
+        let controlplaneOK = run("/usr/bin/curl", probeArgs + [probeURL]).status == 0
+
+        // 控制平面已經不通就不必再量 DERP —— 結論不會變,只會多等十幾秒。
+        // 通了才問第二個問題;任一個 DERP 節點回應就停,不必兩個都跑。
+        var derpOK = false
+        if controlplaneOK {
+            for url in derpProbeURLs where run("/usr/bin/curl", probeArgs + [url]).status == 0 {
+                derpOK = true
+                break
+            }
+            if !derpOK { Log.write("自動跳板:控制平面通,但 DERP 從實體介面出不去(WARP 之類的防漏會這樣)") }
+        }
+        return verdict(controlplaneOK: controlplaneOK, derpOK: derpOK)
+    }
+
+    /// 兩個問題任一個答「不通」就是被擋。抽出來是為了讓測試釘住這條真值表 ——
+    /// 「控制平面通 + DERP 不通 = 被擋」正是 2026-09-04 之前漏掉的那一格。
+    static func verdict(controlplaneOK: Bool, derpOK: Bool) -> Bool {
+        !(controlplaneOK && derpOK)
     }
 
     // MARK: - 主要判斷
