@@ -609,6 +609,27 @@ enum Relay {
             return
         }
         let saved = mode()
-        if saved != .off { start(saved) }
+        guard saved != .off else { return }
+
+        // 啟動時要重試,而且失敗一定要寫 log。
+        //
+        // 2026-09-04 實測:`sudo ./install.sh` 重啟 helper,啟動路徑先 stop() 把舊的 sshuttle
+        // 收掉(syslog 01:19:46 `exiting on signal 15`),接著 start() 失敗 —— 但原本這行
+        // 把回傳的錯誤字串直接丟掉,log 一個字都沒有。跳板就這樣空了一分鐘,直到
+        // supervise() 在 01:20:49 才補回來;這一分鐘裡 WARP 開著,Tailscale 對每一個
+        // DERP 區域都跳「Relay Server Unavailable」。使用者看到的是 Tailscale 壞了,
+        // 實際上是 helper 自己把跳板砍掉又沒開回來,還沒留下任何線索。
+        //
+        // 這裡跑在背景佇列(main.swift 把 restoreSavedMode 丟進 DispatchQueue.global()),
+        // 所以 sleep 不會擋住 socket。三次、各隔五秒,夠跨過網路服務還沒解出來、
+        // WARP 正在重連這類暫態;三次都不行就交給每分鐘的 supervise(),而且原因已經在 log 裡。
+        for attempt in 1...3 {
+            guard let problem = start(saved) else {
+                Log.write("啟動:跳板(\(saved.rawValue))已開" + (attempt > 1 ? "(第 \(attempt) 次才成功)" : ""))
+                return
+            }
+            Log.write("!! 啟動:跳板(\(saved.rawValue))開不起來(第 \(attempt)/3 次)— \(problem)")
+            if attempt < 3 { Thread.sleep(forTimeInterval: 5) }
+        }
     }
 }
