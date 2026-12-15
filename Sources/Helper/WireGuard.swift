@@ -341,6 +341,12 @@ enum WireGuard {
             // 都是 10.20.0.0/24)。挑活著的那條,用長一位的兩條前綴壓過去 ——
             // 不刪對方的路由,我們撤掉時它自然恢復。
             guard let (lo, hi) = p.halves else {
+                // 「維持現狀」要真的把自己原本那條留下來 —— 不放進 want,下面的對帳就會把它刪掉。
+                // 2026-12-15 實測:官方 App 的同名隧道被啟動,帶著同樣四條 /32 上線,
+                // 這裡只寫了「維持現狀」卻沒保留,OFFICE 2 的路由被自己刪光,斷線一分鐘。
+                if let mine = installed.first(where: { $0.kind == "global" && $0.prefix == p.normalized }) {
+                    want.insert(mine)
+                }
                 WarnOnce.fire("wg:overlap:host:\(p.normalized)",
                               "WireGuard「\(cfg.name)」:\(p.normalized) 已經由 \(other) 宣告,單一主機無法切半,維持現狀")
                 continue
@@ -502,6 +508,15 @@ enum WireGuard {
         for slug in enabled().sorted() where valid(slug) {
             if let iface = interface(of: slug) {
                 guard case .success(let cfg)? = load(slug) else { continue }
+                // 上線時擋得住官方 App,上線之後擋不住:有人在 App 裡按了連線,同一把金鑰就兩邊搶。
+                // 不替使用者斷掉它(那是使用者明確按下去的),但要留下線索 —— 症狀是兩邊時通時不通,
+                // 很難聯想到是重複連線。
+                if let clash = clashingNEService(cfg) {
+                    WarnOnce.fire("wg:clash:\(slug)",
+                                  "!! WireGuard「\(cfg.name)」:官方 App 的「\(clash)」也連上同一個端點,同一把金鑰兩邊會互搶 —— 斷開其中一邊")
+                } else {
+                    WarnOnce.clear("wg:clash:\(slug)")
+                }
                 reconcileRoutes(slug, cfg, iface)
             } else if let problem = up(slug) {
                 WarnOnce.fire("wg:supervise:\(slug)", "!! WireGuard \(slug) 掉了,重開失敗 — \(problem)")
