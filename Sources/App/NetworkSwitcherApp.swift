@@ -13,6 +13,7 @@
 
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - 模式
 
@@ -195,9 +196,16 @@ final class Switcher {
         }
     }
 
-    func refresh() { perform("status", busywait: false) }
+    func refresh() {
+        perform("status", busywait: false)
+        wireguard.reload()
+    }
     func select(_ mode: SwitchMode) { perform("set \(mode.id)", busywait: true) }
     func selectRelay(_ choice: RelayChoice) { perform("relay \(choice.id)", busywait: true) }
+
+    /// 分開一個往返:`status` 每十秒一次,而 WireGuard 清單要逐條問 ifconfig 與 wg ——
+    /// 併進 status 的話,隧道一多,整個面板的狀態就跟著慢。
+    let wireguard = WireGuardStore()
 
     // MARK: 給介面用的衍生值
 
@@ -290,6 +298,10 @@ struct StatusPanel: View {
             networkRow
             Divider().padding(.vertical, 10)
             controls
+            if !switcher.wireguard.tunnels.isEmpty {
+                Divider().padding(.vertical, 10)
+                WireGuardRows(store: switcher.wireguard)
+            }
             Divider().padding(.vertical, 10)
             footer
         }
@@ -432,6 +444,13 @@ struct StatusPanel: View {
                 Label("路由與網域", systemImage: "list.bullet.rectangle")
             }
 
+            Button {
+                NSApp.activate(ignoringOtherApps: true)
+                openWindow(id: "wg-manager")
+            } label: {
+                Label("WireGuard", systemImage: "point.3.connected.trianglepath.dotted")
+            }
+
             Spacer(minLength: 0)
 
             Button {
@@ -455,13 +474,14 @@ struct StatusPanel: View {
 /// 一筆路由或監看目標。`kind` 決定刪不刪得掉。
 struct RelayEntry: Identifiable, Hashable {
     let value: String
-    let kind: String        // seed / derp / custom
+    let kind: String        // seed / derp / custom / auto
     var id: String { value }
 
     var badge: String {
         switch kind {
         case "seed": "內建"
         case "derp": "DERP"
+        case "auto": "自動"
         default: "自訂"
         }
     }
@@ -470,12 +490,14 @@ struct RelayEntry: Identifiable, Hashable {
         switch kind {
         case "seed": .secondary
         case "derp": .blue
+        case "auto": .orange
         default: .green
         }
     }
 
     /// 只有內建種子刪不掉 —— 它一定會被加回來。DERP 刪得掉:
     /// 判定被擋時才會重新補,換到不擋的網路之後就該清得乾淨。
+    /// 「自動」刪得掉:helper 會記住,這個網路 24 小時內不再自動加回來。
     var removable: Bool { kind != "seed" }
 }
 
@@ -582,7 +604,7 @@ struct RelayManagerView: View {
 
             section(
                 title: "路由",
-                note: "這些目的地走跳板,其餘直連。內建與 DERP 由程式維護。",
+                note: "這些目的地走跳板,其餘直連。內建與 DERP 由程式維護;「自動」是逐目標判斷或被動偵測學到的,24 小時重測。",
                 empty: "路由表是空的",
                 emptyHint: "跳板開起來之後會自動補上 Tailscale 的基礎設施。",
                 entries: lists.routes,
@@ -594,14 +616,14 @@ struct RelayManagerView: View {
             )
 
             section(
-                title: "監看網域",
-                note: "會先測直連,確認被擋才把該網域的位址加進路由。",
+                title: "監看目標",
+                note: "每個目標分別量直連、WARP、跳板,挑第一條通的;WARP 開著時優先走 WARP。網路換了會重新判斷。",
                 empty: "沒有監看目標",
                 emptyHint: "加一個常連不上的網域,讓探測器判斷它是不是被擋了。",
                 entries: lists.watch,
                 remove: lists.removeWatch,
                 field: $newHost,
-                placeholder: "example.com",
+                placeholder: "example.com、example.com:8443 或 192.0.2.7:22",
                 action: "測試並加入",
                 submit: { lists.addWatch(newHost); newHost = "" }
             )
@@ -661,6 +683,290 @@ struct RelayManagerView: View {
     }
 }
 
+// MARK: - WireGuard(helper 管理的隧道)
+
+struct WGTunnel: Identifiable, Hashable {
+    let slug: String
+    let name: String
+    let enabled: Bool
+    let interface: String?
+    let handshakeAge: Int?
+    let allowedIPs: [String]
+    let endpoints: [String]
+    let routes: [String]
+    let error: String?
+    var id: String { slug }
+
+    var isUp: Bool { interface != nil }
+
+    /// 「介面在」不等於「通」。WireGuard 沒有連線的概念,只有最後一次握手 ——
+    /// 超過三分鐘沒握手,對端多半已經收不到我們了(WireGuard 自己的重新握手週期是兩分鐘)。
+    var healthy: Bool { isUp && (handshakeAge.map { $0 < 180 } ?? false) }
+
+    var statusText: String {
+        if let error { return error }
+        guard let interface else { return enabled ? "正在重新連線" : "未連線" }
+        guard let age = handshakeAge else { return "\(interface) · 還沒握手" }
+        let ago = age < 60 ? "\(age) 秒前" : "\(age / 60) 分鐘前"
+        return "\(interface) · 握手 \(ago)"
+    }
+}
+
+@MainActor
+@Observable
+final class WireGuardStore {
+    var tunnels: [WGTunnel] = []
+    var toolsReady = true
+    var problem: String?
+    var busy = false
+
+    func reload() { send("wg-list", busy: false) }
+    func set(_ slug: String, on: Bool) { send(on ? "wg-up \(slug)" : "wg-down \(slug)", busy: true) }
+    func delete(_ slug: String) { send("wg-delete \(slug)", busy: true) }
+
+    /// 接受從 WireGuard App 匯出的 `.conf`,或它「Export Tunnels to Zip」的 zip。
+    func importFiles(_ urls: [URL]) {
+        var payloads: [String] = []
+        var unreadable: [String] = []
+        for url in urls {
+            let found = Self.configs(in: url)
+            if found.isEmpty { unreadable.append(url.lastPathComponent) }
+            for (name, text) in found {
+                guard let json = try? JSONSerialization.data(withJSONObject: ["name": name, "conf": text])
+                else { continue }
+                payloads.append(json.base64EncodedString())
+            }
+        }
+        if !unreadable.isEmpty {
+            problem = "讀不到 WireGuard 設定:\(unreadable.joined(separator: "、"))"
+        }
+        guard !payloads.isEmpty else { return }
+        busy = true
+        Task.detached(priority: .userInitiated) { [weak self] in
+            var last: Result<[String: Any], Error>?
+            var failures: [String] = []
+            for p in payloads {
+                let r = Result { try Helper.sendRaw("wg-import \(p)") }
+                if case .failure(let e) = r { failures.append(e.localizedDescription) }
+                last = r
+            }
+            let failed = failures
+            let final = last
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.busy = false
+                if !failed.isEmpty { self.problem = failed.joined(separator: "\n") }
+                if case .success(let json)? = final { self.apply(json) } else { self.reload() }
+            }
+        }
+    }
+
+    /// 檔名(去掉副檔名)當成預設的隧道名稱 —— WireGuard App 匯出時就是用隧道名稱命名檔案的。
+    nonisolated private static func configs(in url: URL) -> [(String, String)] {
+        if url.pathExtension.lowercased() == "zip" {
+            let tmp = FileManager.default.temporaryDirectory
+                .appendingPathComponent("wg-import-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let unzip = Process()
+            unzip.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+            unzip.arguments = ["-x", "-k", url.path, tmp.path]
+            do { try unzip.run(); unzip.waitUntilExit() } catch { return [] }
+            guard unzip.terminationStatus == 0,
+                  let walker = FileManager.default.enumerator(at: tmp, includingPropertiesForKeys: nil)
+            else { return [] }
+            return walker.compactMap { $0 as? URL }
+                .filter { $0.pathExtension.lowercased() == "conf" && !$0.lastPathComponent.hasPrefix("._") }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+                .compactMap { f in
+                    (try? String(contentsOf: f, encoding: .utf8)).map {
+                        (f.deletingPathExtension().lastPathComponent, $0)
+                    }
+                }
+        }
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        return [(url.deletingPathExtension().lastPathComponent, text)]
+    }
+
+    private func send(_ command: String, busy showBusy: Bool) {
+        if showBusy { busy = true; problem = nil }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let outcome = Result { try Helper.sendRaw(command) }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if showBusy { self.busy = false }
+                switch outcome {
+                case .success(let json): self.apply(json)
+                case .failure(let error):
+                    // 輪詢失敗不蓋掉清單 —— 助手暫時沒回應時,畫面維持上一次的狀態
+                    // 比整個清空好認得多。使用者按的動作失敗才顯示。
+                    if showBusy { self.problem = error.localizedDescription }
+                    if showBusy { self.reload() }
+                }
+            }
+        }
+    }
+
+    private func apply(_ json: [String: Any]) {
+        toolsReady = json["toolsReady"] as? Bool ?? true
+        guard let items = json["tunnels"] as? [[String: Any]] else { return }
+        tunnels = items.compactMap { t in
+            guard let slug = t["slug"] as? String else { return nil }
+            return WGTunnel(
+                slug: slug,
+                name: t["name"] as? String ?? slug,
+                enabled: t["enabled"] as? Bool ?? false,
+                interface: t["interface"] as? String,
+                handshakeAge: t["handshakeAge"] as? Int,
+                allowedIPs: t["allowedIPs"] as? [String] ?? [],
+                endpoints: t["endpoints"] as? [String] ?? [],
+                routes: t["routes"] as? [String] ?? [],
+                error: t["error"] as? String)
+        }
+    }
+}
+
+/// 面板裡的開關列。詳細資訊與匯入/刪除在 WireGuard 視窗。
+struct WireGuardRows: View {
+    let store: WireGuardStore
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("WireGuard").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                if store.busy { ProgressView().controlSize(.mini) }
+            }
+            ForEach(store.tunnels) { t in
+                Toggle(isOn: Binding(get: { t.enabled }, set: { store.set(t.slug, on: $0) })) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(t.healthy ? Color.green : (t.isUp ? Color.orange : Color.secondary.opacity(0.4)))
+                            .frame(width: 7, height: 7)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(t.name).font(.callout)
+                            Text(t.statusText).font(.caption2).foregroundStyle(.secondary)
+                                .lineLimit(1).truncationMode(.middle)
+                        }
+                    }
+                }
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .disabled(store.busy || t.error != nil)
+            }
+            if let problem = store.problem {
+                Text(problem).font(.caption2).foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+struct WireGuardManagerView: View {
+    @State private var store = WireGuardStore()
+    @State private var pendingDelete: WGTunnel?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("WireGuard 隧道").font(.headline)
+                Spacer()
+                if store.busy { ProgressView().controlSize(.small) }
+                Button("匯入設定檔…", action: pickFiles).disabled(store.busy)
+            }
+            Text("由 Network Switcher 直接執行,可以同時開好幾條。設定檔的 DNS 不會變成全機預設;"
+                 + "要解析內部名稱,在設定檔加 `# Domains = corp.example`。"
+                 + "同一條不要在官方 WireGuard App 裡同時連。")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if !store.toolsReady {
+                Label("找不到 wireguard-go 或 wg —— 先執行 brew install wireguard-tools wireguard-go",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout).foregroundStyle(.orange)
+            }
+            if let problem = store.problem {
+                Label(problem, systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout).foregroundStyle(.red)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if store.tunnels.isEmpty {
+                ContentUnavailableView {
+                    Label("還沒有隧道", systemImage: "point.3.connected.trianglepath.dotted")
+                } description: {
+                    Text("在 WireGuard App 用「Export Tunnels to Zip」匯出,再從這裡匯入 zip 或 .conf。")
+                }
+                .frame(maxHeight: .infinity)
+            } else {
+                List(store.tunnels) { t in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(t.name).font(.body.weight(.medium))
+                            Text(t.statusText).font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            Toggle("", isOn: Binding(get: { t.enabled },
+                                                     set: { store.set(t.slug, on: $0) }))
+                                .toggleStyle(.switch).controlSize(.small).labelsHidden()
+                                .disabled(store.busy || t.error != nil)
+                                .accessibilityLabel("連線 \(t.name)")
+                            Button(role: .destructive) { pendingDelete = t } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(store.busy)
+                            .help("刪除")
+                            .accessibilityLabel("刪除 \(t.name)")
+                        }
+                        detail("端點", t.endpoints)
+                        detail("AllowedIPs", t.allowedIPs)
+                        if !t.routes.isEmpty { detail("路由", t.routes) }
+                    }
+                    .padding(.vertical, 3)
+                }
+                .listStyle(.inset)
+            }
+        }
+        .padding(18)
+        .frame(width: 520, height: 520)
+        .task { store.reload() }
+        .confirmationDialog("刪除「\(pendingDelete?.name ?? "")」?",
+                            isPresented: Binding(get: { pendingDelete != nil },
+                                                 set: { if !$0 { pendingDelete = nil } })) {
+            Button("刪除", role: .destructive) {
+                if let t = pendingDelete { store.delete(t.slug) }
+                pendingDelete = nil
+            }
+        } message: {
+            Text("會先斷線,再刪掉 helper 保存的設定檔(含私鑰)。官方 App 裡的那份不受影響。")
+        }
+    }
+
+    private func detail(_ title: String, _ values: [String]) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(title).font(.caption2).foregroundStyle(.secondary).frame(width: 70, alignment: .leading)
+            Text(values.isEmpty ? "—" : values.joined(separator: "  "))
+                .font(.system(.caption, design: .monospaced))
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func pickFiles() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        var types: [UTType] = [.zip]
+        if let conf = UTType(filenameExtension: "conf") { types.append(conf) }
+        panel.allowedContentTypes = types
+        panel.message = "選 WireGuard App 匯出的 zip,或單一 .conf"
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK else { return }
+        store.importFiles(panel.urls)
+    }
+}
+
 // MARK: - App
 
 @main
@@ -683,6 +989,11 @@ struct NetworkSwitcherApp: App {
         // 要先 activate 才會跑到前景 —— 否則按了看起來像沒反應。
         Window("跳板路由與網域", id: "relay-manager") {
             RelayManagerView()
+        }
+        .windowResizability(.contentSize)
+
+        Window("WireGuard", id: "wg-manager") {
+            WireGuardManagerView()
         }
         .windowResizability(.contentSize)
     }

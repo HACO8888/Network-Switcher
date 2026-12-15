@@ -101,6 +101,53 @@ enum WARP {
         return nil
     }
 
+    // MARK: - 連線狀態(給網路識別用)
+
+    private static let stateLock = NSLock()
+    private nonisolated(unsafe) static var lastKnownConnected = false
+    private nonisolated(unsafe) static var stateReadAt: Date?
+    private static let stateTTL: TimeInterval = 15
+
+    /// WARP 現在連著嗎 —— 給 `RelayAuto.Identity` 當鍵的一部分。
+    ///
+    /// **讀不到就沿用上一次讀到的值**,從沒讀到過當成關。這裡不能回 nil 讓呼叫端
+    /// 自己處理:識別一變,evaluate 就會停跳板、重新偵測,warp-cli 偶爾逾時一次
+    /// 就等於砍斷一次所有經跳板的連線。不知道的時候,正確的動作是當作沒變。
+    ///
+    /// 有快取:`status()` 每十秒經過 `currentVerdict()` → `identity()` 一次,
+    /// 而 socket 迴圈是單執行緒的,不能每次都等一個外部指令。
+    /// 網路剛變的時候呼叫:WARP 連上/斷開本身就是一次網路變更,
+    /// 這時候快取裡的值一定是舊的。2026-12-15 實測:WARP 連上 2 秒後的判斷
+    /// 讀到快取的「關」,自動繞道以為什麼都沒變,要等十分鐘後的定期量測才補上。
+    static func invalidateState() {
+        stateLock.lock()
+        stateReadAt = nil
+        stateLock.unlock()
+    }
+
+    static func connectedForIdentity() -> Bool {
+        stateLock.lock()
+        if let at = stateReadAt, Date().timeIntervalSince(at) < stateTTL {
+            defer { stateLock.unlock() }
+            return lastKnownConnected
+        }
+        stateLock.unlock()
+
+        // 子行程在鎖外面跑 —— 鎖住等 warp-cli 的話,其他執行緒會跟著排隊。
+        var fresh: Bool?
+        if FileManager.default.isExecutableFile(atPath: cli) {
+            fresh = parseConnected(run(cli, ["--accept-tos", "status"], timeout: 8).out)
+        } else {
+            fresh = false   // 沒裝 WARP 是確定的答案,不是讀不到
+        }
+
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if let fresh { lastKnownConnected = fresh }
+        stateReadAt = Date()
+        return lastKnownConnected
+    }
+
     // MARK: - 期望集合
 
     /// 回傳期望集合,以及因為兩條硬規則被丟掉的項目(呼叫端要 log)。
@@ -109,17 +156,37 @@ enum WARP {
     /// (`config.sh` 的 `RELAY_HOST` 不保證是 IP),而 Prefix() 對主機名回 nil ——
     /// 原本直接把 relayHost 丟進來的寫法會靜默跳過它,跳板的 SSH 於是被包進 WARP,
     /// 更糟的是下一輪 desired 少了那條、ledger 裡卻記著,就變成一次**刪除**。
+    ///
+    /// `derpAddresses`(DERP 節點)**不過**「跟跳板路由重疊就丟掉」那道防護,只過解析器防護。
+    /// 那道防護保護的是「WARP 關著、跳板在導」的情況 —— 但 WARP 關著時排除清單根本不起作用;
+    /// 而 WARP 開著時跳板對 DERP 本來就無能為力:tailscaled 綁實體介面連 DERP,
+    /// 沒排除的目的地會被 WARP 在 socket 層直接拒絕(2026-12-15 實測 1 ms 就 refused),
+    /// 封包根本到不了 pf。排除之後實測是直連(connect 22–35 ms,不是本機 sshuttle 的 0 ms)。
+    /// 所以 DERP 的兩條路是分開的:WARP 關 → 跳板;WARP 開 → 排除後直連。
+    ///
+    /// `extraHosts`:自動繞道在 WARP 開著時判定「直連」的網域,照名字排除(理由見 Bypass.directHosts)。
     static func desired(endpoints: [VPNEndpoint], relayAddresses: [String],
-                        relayRoutes: [String]) -> (set: WARPSet, dropped: [String]) {
+                        relayRoutes: [String], derpAddresses: [String] = [],
+                        extraHosts: [String] = [])
+        -> (set: WARPSet, dropped: [String]) {
         var set = WARPSet(ranges: Set(tailscaleRanges.compactMap { Prefix($0)?.normalized }),
-                          hosts: Set(tailscaleHosts), fallbacks: Set(fallbackDomains))
+                          hosts: Set(tailscaleHosts).union(extraHosts), fallbacks: Set(fallbackDomains))
         var dropped: [String] = []
-        let blocked = relayRoutes.compactMap(Prefix.init) + resolverGuard.compactMap(Prefix.init)
+        let resolvers = resolverGuard.compactMap(Prefix.init)
+        let blocked = relayRoutes.compactMap(Prefix.init) + resolvers
 
         let candidates = endpoints.flatMap(\.addresses) + relayAddresses
         for text in candidates {
             guard let p = Prefix(text) else { continue }
             if blocked.contains(where: { $0.overlaps(p) }) {
+                dropped.append(p.normalized)
+            } else {
+                set.ranges.insert(p.normalized)
+            }
+        }
+        for text in derpAddresses {
+            guard let p = Prefix(text) else { continue }
+            if resolvers.contains(where: { $0.overlaps(p) }) {
                 dropped.append(p.normalized)
             } else {
                 set.ranges.insert(p.normalized)
@@ -320,10 +387,15 @@ enum WARP {
         } else {
             WarnOnce.clear("relay:unresolved:\(relayHost)")
         }
+        // 自動繞道在 WARP 開著時判定「直連」的目標,跟 DERP 是同一類:要繞過 WARP 才通。
+        let derp = Relay.derpAddresses() + Bypass.directAddresses()
+        // 裝了 Tailscale 卻連快取都沒有 DERP 清單:這輪缺席,不是「不再需要」。
+        let derpMissing = Relay.tailscalePath != nil && derp.isEmpty
         let incomplete = isIncomplete(discovered: discovered, relayHost: relayHost,
-                                      relayAddresses: relayAddresses)
+                                      relayAddresses: relayAddresses) || derpMissing
         let (want, dropped) = desired(endpoints: discovered ?? [], relayAddresses: relayAddresses,
-                                      relayRoutes: Relay.routes())
+                                      relayRoutes: Relay.routes(), derpAddresses: derp,
+                                      extraHosts: Bypass.directHosts())
         for d in dropped { WarnOnce.fire("drop:\(d)", "\(d) 跟跳板路由或 WARP 解析器重疊,不加進 WARP 排除") }
 
         let ledgerRead = readLedger()

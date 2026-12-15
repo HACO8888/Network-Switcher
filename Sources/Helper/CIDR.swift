@@ -56,6 +56,54 @@ struct Prefix: Equatable {
         return "\(text)/\(length)"
     }
 
+    private init(bytes: [UInt8], length: Int, isV6: Bool) {
+        self.bytes = bytes
+        self.length = length
+        self.isV6 = isV6
+    }
+
+    /// 位址部分(不帶長度)。
+    var address: String {
+        let n = normalized
+        return String(n[..<(n.lastIndex(of: "/") ?? n.endIndex)])
+    }
+
+    /// 主機位元清成 0。WireGuard 設定檔常寫 `10.20.1.1/30` 這種「位址/長度」,
+    /// 拿去加路由或跟路由表比對之前要先變成網段 `10.20.1.0/30`。
+    var network: Prefix {
+        Prefix(bytes: Prefix.prefixBits(bytes, length), length: length, isV6: isV6)
+    }
+
+    /// 對半切成兩個長一位的前綴。/32、/128 切不了。
+    ///
+    /// 用途:同一段已經被別的介面(Tailscale 的 subnet router)宣告時,
+    /// 加兩條更長的前綴就能壓過它,而且完全不必動它的路由 ——
+    /// 我們這邊撤掉時,它的那條自然恢復作用。
+    var halves: (Prefix, Prefix)? {
+        let max = isV6 ? 128 : 32
+        guard length < max else { return nil }
+        let base = Prefix.prefixBits(bytes, length)
+        var upper = base
+        upper[length / 8] |= UInt8(0x80 >> (length % 8))
+        return (Prefix(bytes: base, length: length + 1, isV6: isV6),
+                Prefix(bytes: upper, length: length + 1, isV6: isV6))
+    }
+
+    /// 網段裡第一個主機位址(網段位址 +1)。拿來當「這段有沒有活著」的預設探測目標。
+    /// /31、/32 這種沒有「網段位址」的,直接回網段本身。
+    var firstHost: String {
+        let max = isV6 ? 128 : 32
+        var b = Prefix.prefixBits(bytes, length)
+        if length < max - 1 { b[b.count - 1] |= 1 }
+        return Prefix(bytes: b, length: max, isV6: isV6).address
+    }
+
+    /// `address` 落在這個網段裡嗎。
+    func contains(_ address: String) -> Bool {
+        guard let p = Prefix(address), p.isV6 == isV6, p.length >= length else { return false }
+        return overlaps(p)
+    }
+
     private static func prefixBits(_ b: [UInt8], _ n: Int) -> [UInt8] {
         var out = [UInt8](repeating: 0, count: b.count)
         var remaining = n

@@ -107,7 +107,9 @@ enum VPNEndpoints {
             }
             out.append(VPNEndpoint(service: name, host: host, addresses: addresses))
         }
-        return out
+        // helper 自己管理的隧道不在 scutil 裡,但它們一樣得排除 —— 端點被包進 WARP
+        // 就是 2026-09-02 那個 100% 掉包。
+        return out + WireGuard.endpoints()
     }
 
     /// 是 IP 就原樣回;是主機名就問系統解析器。

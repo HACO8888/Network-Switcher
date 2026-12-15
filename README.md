@@ -10,7 +10,9 @@ Tailscale 的控制平面與 DERP 一起被擋。這個專案處理的就是這�
 | **自動判斷** | 偵測這個網路擋不擋 Tailscale,擋就開跳板、不擋就關。判斷連同閘道 MAC 記起來,換回同一個網路立刻套用 |
 | **加密 DNS** | 自架網域的 DoH。公開供應商的名字都在黑名單上,自架的不可能在一份人工維護的清單裡 |
 | **SSH 跳板** | 只導被擋的目的地,其餘直連。Tailscale 的基礎設施(含 88 個 DERP 節點)自動納入 |
-| **跟 WARP 共存** | 一般流量走 WARP,跳板與每一條 WireGuard 隧道直連。排除清單由 helper 自動維護 |
+| **逐目標自動繞道** | 每個監看目標(網域、IP、埠)分別量直連、WARP、跳板,挑通的那條;另有被動偵測從實際失敗的連線學 |
+| **跟 WARP 共存** | 一般流量走 WARP,跳板、每一條 WireGuard 與所有 DERP 節點直連。排除清單由 helper 自動維護 |
+| **多條 WireGuard** | helper 直接跑 wireguard-go,同時開幾條都行;跟 Tailscale 宣告同一段時自動挑活著的那條 |
 
 需要 macOS 14 以上、一台能 SSH 的主機當跳板,以及一個自己的網域。
 
@@ -114,6 +116,30 @@ DERP 與 STUN 全被 WARP 的防漏擋掉,`netcheck` 回 `UDP: false`、`Nearest
 只放一個 DERP 節點會被那個節點自己的故障誤導 —— 2026-09-04 檀香山整區從跳板主機與 WARP 都連不到,
 那是上游的問題,Tailscale 只會對那一區警告,別的區域照常。
 
+### 逐目標自動繞道
+
+上面的判斷只回答一個問題:「這個網路擋不擋 Tailscale」。但網路擋的常常是一部分 ——
+選單「路由與網域…」的**監看目標**(`example.com`、`example.com:8443`、`192.0.2.7:22`)會逐一判斷:
+
+| | WARP 關 | WARP 開 |
+|---|---|---|
+| 第一選擇 | 直連 | WARP |
+| 不通時 | 跳板(加一條「自動」路由) | 直連(網域照名字、IP 照位址加進 WARP 排除) |
+| 都不通 | 維持原狀 | 維持原狀 |
+
+結果依實體網路(閘道|MAC)記,24 小時重測,換網路或 WARP 開關時立刻重測。
+介面上刪掉一條「自動」路由,那個位址 24 小時內不會再被加回來。
+
+**被動偵測**:WARP 關著時,helper 在實體介面上跑 `tcpdump`(只收 SYN 與 RST),
+同一個目的地「握手階段被 reset」或「SYN 連送三次沒回應」累積三次,而且跳板連得到,
+就把它導進跳板。私有網段、tailnet、跳板主機、DERP、VPN 端點一律不理。
+**WARP 開著時整個停掉** —— 那時實體介面上的失敗是 WARP 自己的防漏造成的,
+實測一開 WARP 就把 `8.8.8.8`、`1.1.1.1` 誤判成被擋。
+
+**WARP 開著時不會選跳板**:2026-12-15 實測(WARP 2026.9、MASQUE、Daemon 模式),
+WARP 連著時 sshuttle 的 pf 重導完全失效 —— 綁不綁介面、重開 sshuttle 都一樣,
+連線照樣直接出去(connect 300 ms,本機接手應該是 0 ms)。要經跳板的東西,只能在 WARP 關著時。
+
 ### 不要把 WARP 的解析器導進跳板
 
 症狀是 WARP 一直連不上,狀態列在 `Connecting` 與 `Unable — Connectivity check failed due to DNS Lookup Failed` 之間跳。
@@ -201,8 +227,11 @@ $ tailscale status
 
 ### 跟 Cloudflare WARP 共存
 
-WARP 當預設出口、Tailscale 控制平面與指定目的地走自家跳板、每一條 WireGuard 隧道直連自己的端點。
-三件事要對齊才成立,而要動的都在 WARP 那邊的排除清單。
+WARP 當預設出口;跳板主機、每一條 WireGuard 的端點、Tailscale 的控制平面與所有 DERP 節點直連。
+要動的都在 WARP 那邊的排除清單。
+
+> WARP 開著時跳板(sshuttle)沒有作用,見「逐目標自動繞道」最後一段。
+> 所以 WARP 開著的時候,被擋的網路上要靠跳板的東西都不會通 —— 要用跳板就把 WARP 關掉。
 
 **消費者版(`warp-cli registration show` → `Account type: Free`)由 helper 自動維護**,不必手動設:
 
@@ -213,6 +242,15 @@ WARP 當預設出口、Tailscale 控制平面與指定目的地走自家跳板�
 | `fd7a:115c:a1e0::/48`、`2606:B740:49::/48`、`2606:B740:1::/48` | Tailscale 的 IPv6 段 |
 | `controlplane` · `login` · `log` · `api` `.tailscale.com` | 網域排除 |
 | `ts.net` | Local Domain Fallback(消費者版只登記網域;解析落到系統解析器,由 Tailscale 自己的 `100.100.100.100` 回答) |
+| derp-map 上每個節點的 IPv4 `/32` 與 IPv6 `/128`(約 186 條) | `tailscale debug derp-map`;讀不到時用上次存的 `derp-nodes.txt` |
+| helper 管理的 WireGuard 端點 | 設定檔的 `Endpoint` |
+| 自動繞道判定「WARP 開著時直連」的目標 | 網域用網域排除、IP 用 `/32` |
+
+**為什麼 DERP 非排除不可:** tailscaled 綁實體介面連 DERP,而 WARP 對綁實體介面、目的地又沒排除的連線
+是在 socket 層直接拒絕(`connect ... Connection refused`,1 ms)—— 封包根本沒產生,跳板也接不到。
+排除之前:`netcheck` UDP: false、Nearest DERP: unknown、Health「could not connect to the relay server」;
+排除之後:UDP: true,27 區 93 個節點各探測三次 279/279 通。DERP 的排除**不受**「跟跳板路由重疊就不加」那條限制 ——
+WARP 關著時排除清單不起作用,跳板照常導;WARP 開著時跳板本來就救不了 DERP。
 
 只動自己加的:helper 加過的項目記在 `/Library/Application Support/Network Switcher/warp-excludes.txt`,
 移除時只移除記過、而且已經不需要的。WARP 預設的 RFC1918、`100.64.0.0/10` 與你自己加的東西一律不碰 ——
@@ -270,6 +308,29 @@ resolver #3  domain: tailnet-example.ts.net.           nameserver[0]: 100.100.10
 自己寫一份 `/etc/resolver/ts.net` 只會跟它打架。
 
 設定完用 `scripts/verify-split.sh` 對一次分流。
+
+### 多條 WireGuard
+
+官方 WireGuard App 一次只能跑一條。整台機器只有一個 NetworkExtension 行程,第二條啟動時
+系統替它建了新的 utun,wireguard-go 卻抓到第一條的 —— 第二條的路由與 DNS 掛在沒人讀的 utun 上,
+`scutil --nc list` 兩條都顯示 Connected,實際收包數 0;它的 DNS 變成系統預設解析器,
+全機查詢逾時。這是 App 的架構,不是 Tailscale 或這個專案造成的。
+
+所以 helper 直接跑 `wireguard-go`(`brew install wireguard-tools wireguard-go`),每條一個行程、一個 utun:
+
+1. 在 WireGuard App 用「Export Tunnels to Zip」匯出。
+2. 選單「WireGuard」→「匯入設定檔…」,選那個 zip(或單一 `.conf`)。設定檔存在
+   `/Library/Application Support/Network Switcher/wireguard/`(root 600)。
+3. 在面板或 WireGuard 視窗打開開關。記住的狀態開機後會自動帶起來。
+
+跟 wg-quick 不同的地方:
+
+- **DNS 不會變成全機預設。** 要解析內部名稱,在設定檔加 `# Domains = corp.example`,
+  helper 寫 `/etc/resolver/corp.example` 指向設定檔的 DNS,隧道下線時移除。
+- **跟別人宣告同一段時挑活著的那條。** 例如 Tailscale 的 subnet router 與 WireGuard 都宣告 `10.20.0.0/24`:
+  helper 綁介面各 ping 一次(`# Probe = 10.20.1.1` 指定目標;沒指定就用落在該段的 DNS,再沒有就用網段 +1),
+  WireGuard 活著就加兩條 `/25` 壓過去,死了就撤掉讓 Tailscale 接手。每分鐘重量一次。
+- **同一把金鑰不能兩邊同時連。** 官方 App 那條還連著的話,helper 會拒絕並說明。
 
 ### 三個踩過的雷
 

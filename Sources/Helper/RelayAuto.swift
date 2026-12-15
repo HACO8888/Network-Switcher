@@ -51,7 +51,21 @@ enum RelayAuto {
         let mac: String
         /// 實體介面。探測一定要綁在它上面,見 blocked()。
         let interface: String
-        var key: String { mac.isEmpty ? gateway : "\(gateway)|\(mac)" }
+        /// WARP 連著嗎。它是識別的一部分,不是附帶資訊 —— 見 key。
+        var warp: Bool = false
+
+        /// 實體網路本身(不含 WARP)。給「這個網路擋什麼」這類跟 WARP 無關的記錄用。
+        var physicalKey: String { mac.isEmpty ? gateway : "\(gateway)|\(mac)" }
+
+        /// 同一個實體網路,WARP 開與關的答案**正好相反**,所以必須是兩筆。
+        ///
+        /// 2026-12-15 實測:家裡的網路在 WARP 關時記成 open,接著 WARP 連上 ——
+        /// tailscaled 走實體介面被 WARP 的防漏擋光,`netcheck` UDP: false、
+        /// Nearest DERP: unknown。但閘道與 MAC 都沒變,evaluate 判定「網路沒換、
+        /// 判斷還新、現況符合」直接 return,跳板整整四十分鐘沒開,log 一個字都沒有。
+        ///
+        /// WARP 關時不加後綴:既有的清單項目照樣有效,不必遷移。
+        var key: String { warp ? "\(physicalKey)|warp" : physicalKey }
     }
 
     static func identity() -> Identity? {
@@ -78,7 +92,8 @@ enum RelayAuto {
             .split(separator: ":").last?
             .trimmingCharacters(in: .whitespaces) ?? ""
 
-        return Identity(gateway: gateway, mac: mac, interface: interface)
+        return Identity(gateway: gateway, mac: mac, interface: interface,
+                        warp: WARP.connectedForIdentity())
     }
 
     // MARK: - pf 重導失效的自動修復
@@ -260,7 +275,7 @@ enum RelayAuto {
 
         // 網路沒換、判斷還新,而且現況已經符合判斷 → 什麼都不用做。
         if !forceProbe, !changed, fresh, let pin {
-            let want: RelayMode = pin.blocked ? .smart : .off
+            let want: RelayMode = (pin.blocked || Bypass.needsRelay()) ? .smart : .off
             if (Relay.runningPID != nil) == (want != .off) { return }
         }
 
@@ -291,6 +306,15 @@ enum RelayAuto {
 
     private static func apply(blocked: Bool, id: Identity, reason: String) {
         guard blocked else {
+            // 網路不擋 Tailscale,不代表沒有別的目標要繞 —— 自動繞道有路由的話跳板得留著。
+            // 少了這條,每分鐘的自檢會把逐目標判斷開起來的跳板關掉,下一輪 Bypass 再開回來,
+            // 每分鐘砍斷一次所有經跳板的連線。
+            if Bypass.needsRelay() {
+                if Relay.runningPID == nil, let problem = Relay.start(.smart) {
+                    Log.write("!! 自動跳板:\(reason) 自動繞道需要跳板,但開不起來 — \(problem)")
+                }
+                return
+            }
             if Relay.runningPID != nil {
                 Relay.stop()
                 Log.write("自動跳板:\(reason) 判定 \(id.key) 沒有擋,已關閉跳板")

@@ -99,6 +99,29 @@ check("resolver guard blocks cloudflare-dns",
 check("resolved relay hostname contributes every address",
       WARP.desired(endpoints: [], relayAddresses: ["203.0.113.10", "203.0.113.11"], relayRoutes: []).set.ranges
         == Set(WARP.tailscaleRanges).union(["203.0.113.10/32", "203.0.113.11/32"]))
+do {
+    // DERP 節點就在跳板路由上(補 DERP 的那 88 條),但仍然要排除 ——
+    // WARP 開著時跳板接不到綁實體介面的 DERP 連線,排除是唯一的路。
+    let derp = WARP.desired(endpoints: [], relayAddresses: [],
+                            relayRoutes: ["198.51.100.30/32"],
+                            derpAddresses: ["198.51.100.30/32", "2001:db8::30/128", "162.159.46.1/32"])
+    check("DERP passes the relay-route guard", derp.set.ranges.contains("198.51.100.30/32"))
+    check("DERP IPv6 included", derp.set.ranges.contains("2001:db8::30/128"))
+    check("DERP still blocked by WARP resolver guard", !derp.set.ranges.contains("162.159.46.1/32")
+          && derp.dropped == ["162.159.46.1/32"])
+}
+
+check("extra hosts excluded by name",
+      WARP.desired(endpoints: [], relayAddresses: [], relayRoutes: [], extraHosts: ["mx.example"]).set.hosts
+        == Set(WARP.tailscaleHosts).union(["mx.example"]))
+
+print("Relay.parseDERPAddresses")
+do {
+    let map = #"{"Regions":{"20":{"RegionCode":"hkg","Nodes":[{"Name":"20c","IPv4":"198.51.100.30","IPv6":"2001:db8::30"},{"Name":"20d","IPv4":"198.51.100.31"}]},"2":{"Nodes":[{"IPv4":"198.51.100.40","IPv6":"none"}]}}}"#
+    check("collects v4 and v6, skips junk",
+          Relay.parseDERPAddresses(map) == ["198.51.100.30/32", "198.51.100.31/32", "198.51.100.40/32", "2001:db8::30/128"])
+    check("not json is nil", Relay.parseDERPAddresses("Tailscale is stopped.") == nil)
+}
 
 print("WARP isIncomplete")
 let okEndpoint = [VPNEndpoint(service: "OFFICE 2", host: "198.51.100.20", addresses: ["198.51.100.20"])]
@@ -219,5 +242,236 @@ check("both reachable = open", !RelayAuto.verdict(controlplaneOK: true, derpOK: 
 check("controlplane reset = blocked", RelayAuto.verdict(controlplaneOK: false, derpOK: false))
 check("controlplane ok but DERP dead (WARP leak protection) = blocked", RelayAuto.verdict(controlplaneOK: true, derpOK: false))
 check("derp ok without controlplane still blocked", RelayAuto.verdict(controlplaneOK: false, derpOK: true))
+
+print("RelayAuto.Identity")
+do {
+    let off = RelayAuto.Identity(gateway: "192.0.2.1", mac: "0:0:5e:0:53:1", interface: "en0", warp: false)
+    let on = RelayAuto.Identity(gateway: "192.0.2.1", mac: "0:0:5e:0:53:1", interface: "en0", warp: true)
+    check("WARP off keeps the legacy key (existing pins stay valid)", off.key == "192.0.2.1|0:0:5e:0:53:1")
+    check("WARP on is a different network as far as the verdict goes", on.key != off.key)
+    check("WARP on key has suffix", on.key == "192.0.2.1|0:0:5e:0:53:1|warp")
+    check("physical key ignores WARP", on.physicalKey == off.physicalKey)
+    let weak = RelayAuto.Identity(gateway: "192.0.2.1", mac: "", interface: "en0", warp: true)
+    check("no MAC: gateway only, still split by WARP", weak.key == "192.0.2.1|warp")
+}
+
+print("Prefix helpers")
+check("network clears host bits", Prefix("10.20.1.1/30")!.network.normalized == "10.20.1.0/30")
+check("halves of /24", Prefix("10.20.0.0/24")!.halves.map { [$0.0.normalized, $0.1.normalized] }
+      == ["10.20.0.0/25", "10.20.0.128/25"])
+check("halves of /0", Prefix("0.0.0.0/0")!.halves.map { [$0.0.normalized, $0.1.normalized] }
+      == ["0.0.0.0/1", "128.0.0.0/1"])
+check("halves of /30 on odd byte", Prefix("10.20.1.0/30")!.halves.map { [$0.0.normalized, $0.1.normalized] }
+      == ["10.20.1.0/31", "10.20.1.2/31"])
+check("/32 cannot be halved", Prefix("192.0.2.7/32")!.halves == nil)
+check("first host of /24", Prefix("10.20.0.0/24")!.firstHost == "10.20.0.1")
+check("first host of /32 is itself", Prefix("192.0.2.7/32")!.firstHost == "192.0.2.7")
+check("contains inside", Prefix("10.20.1.0/30")!.contains("10.20.1.1"))
+check("contains outside", !Prefix("10.20.1.0/30")!.contains("10.20.1.5"))
+check("address strips length", Prefix("10.9.0.8/32")!.address == "10.9.0.8")
+
+print("WGConfig.parse")
+do {
+    let conf = """
+    # Name = SITE1 MGMT
+    # Domains = mgmt.example, corp.example
+    [Interface]
+    PrivateKey = aGVsbG8taS1hbS1hLXByaXZhdGUta2V5LWZvci10ZXN0cz0=
+    Address = 10.20.10.4/32
+    DNS = 10.20.1.1
+    MTU = 1380
+    PostUp = echo nope
+
+    [Peer]
+    PublicKey = cGVlci1wdWJsaWMta2V5LWZvci10ZXN0cy1vbmx5LXg9PT0=
+    AllowedIPs = 10.20.0.0/24, 10.20.1.1/30
+    Endpoint = vpn.example.net:51820
+    PersistentKeepalive = 25
+    """
+    let parsed = WGConfig.parse(conf, fallbackName: "x")
+    check("parses a WireGuard App export", (try? parsed.get()) != nil)
+    let c = (try? parsed.get()) ?? WGConfig(name: "")
+    check("name from comment", c.name == "SITE1 MGMT")
+    check("domains from comment", c.domains == ["mgmt.example", "corp.example"])
+    check("address", c.addresses == ["10.20.10.4/32"])
+    check("dns", c.dns == ["10.20.1.1"])
+    check("mtu", c.mtu == 1380)
+    check("allowed IPs normalized to networks", c.allowedIPs == ["10.20.0.0/24", "10.20.1.0/30"])
+    check("endpoint", c.endpoints == ["vpn.example.net:51820"])
+    check("wg text drops wg-quick keys", !c.wgText.contains("Address") && !c.wgText.contains("DNS")
+          && !c.wgText.contains("MTU") && !c.wgText.contains("PostUp"))
+    check("wg text keeps wg keys", c.wgText.contains("PrivateKey") && c.wgText.contains("PublicKey")
+          && c.wgText.contains("AllowedIPs") && c.wgText.contains("Endpoint")
+          && c.wgText.contains("PersistentKeepalive"))
+    check("probe target prefers DNS inside the prefix", c.probeTarget(for: Prefix("10.20.1.0/30")!) == "10.20.1.1")
+    check("probe target falls back to first host", c.probeTarget(for: Prefix("10.20.0.0/24")!) == "10.20.0.1")
+    check("split tunnel is not full", !c.isFullTunnel)
+}
+do {
+    let noKey = "[Interface]\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = x\nAllowedIPs = 10.0.0.0/24\n"
+    check("missing private key rejected", WGConfig.parse(noKey, fallbackName: "x") == .failure(.missing("PrivateKey")))
+    let noPeer = "[Interface]\nPrivateKey = k\nAddress = 10.0.0.2/32\n"
+    check("missing peer rejected", WGConfig.parse(noPeer, fallbackName: "x") == .failure(.missing("[Peer] 的 PublicKey")))
+    let badAllowed = "[Interface]\nPrivateKey = k\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = p\nAllowedIPs = nope\n"
+    check("bad AllowedIPs rejected", WGConfig.parse(badAllowed, fallbackName: "x") == .failure(.invalid("AllowedIPs 格式不對:nope")))
+    let full = "[Interface]\nPrivateKey = k\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = p\nAllowedIPs = 0.0.0.0/0\n"
+    if case .success(let f) = WGConfig.parse(full, fallbackName: "Full Tunnel") {
+        check("full tunnel detected", f.isFullTunnel)
+        check("fallback name used", f.name == "Full Tunnel")
+    } else { check("full tunnel parses", false) }
+}
+check("slug from spaced name", WGConfig.slug("OFFICE 2") == "office-2")
+check("slug strips odd chars", WGConfig.slug("  SITE1 / MGMT!! ") == "site1-mgmt")
+check("slug never empty", WGConfig.slug("台中") == "tunnel")
+
+print("RouteTable")
+do {
+    let netstat = """
+    Routing tables
+
+    Internet:
+    Destination        Gateway            Flags               Netif Expire
+    default            192.168.20.1       UGScg                 en7
+    default            link#47            UCSIg              utun14
+    10.20/24           link#47            UCS                utun14
+    10.20/24           link#48            UCSI               utun11
+    10.20.1/30         link#47            UCS                utun14
+    10.9.0.8         10.9.0.8         UH                 utun11
+    192.168.66         link#50            UCS                utun11
+    127                127.0.0.1          UCS                   lo0
+    """
+    let t = RouteTable.parse(netstat)
+    check("parses abbreviated /24", t.contains { $0.prefix == Prefix("10.20.0.0/24")! && $0.interface == "utun14" && !$0.scoped })
+    check("scoped flag", t.contains { $0.prefix == Prefix("10.20.0.0/24")! && $0.interface == "utun11" && $0.scoped })
+    check("classful without slash", t.contains { $0.prefix == Prefix("192.168.66.0/24")! })
+    check("host flag means /32", t.contains { $0.prefix == Prefix("10.9.0.8/32")! })
+    check("default is /0", t.contains { $0.prefix == Prefix("0.0.0.0/0")! && $0.interface == "en7" })
+    let others = RouteTable.others(for: Prefix("10.20.0.0/24")!, in: t, excluding: "utun20")
+    check("others lists both tunnels claiming the /24", others == ["utun14", "utun11"])
+    check("others excludes our own", RouteTable.others(for: Prefix("10.20.1.0/30")!, in: t, excluding: "utun14").isEmpty)
+    check("others ignores loopback", RouteTable.others(for: Prefix("127.0.0.0/8")!, in: t, excluding: "utun20").isEmpty)
+}
+
+print("OverlapPolicy")
+check("ours alive wins", OverlapPolicy.choose(oursAlive: true, theirs: "utun14", theirsAlive: true) == .ours)
+check("ours alive, theirs dead", OverlapPolicy.choose(oursAlive: true, theirs: "utun14", theirsAlive: false) == .ours)
+check("ours dead, theirs alive", OverlapPolicy.choose(oursAlive: false, theirs: "utun14", theirsAlive: true) == .theirs("utun14"))
+check("both dead keeps current (don't guess)", OverlapPolicy.choose(oursAlive: false, theirs: "utun14", theirsAlive: false) == .keep)
+
+print("BypassTarget.parse")
+check("bare domain defaults to 443", BypassTarget.parse("Example.COM") == BypassTarget(host: "example.com", port: 443))
+check("bare domain key unchanged (existing watch list)", BypassTarget.parse("example.com")?.key == "example.com")
+check("domain with port", BypassTarget.parse("example.com:8443")?.key == "example.com:8443")
+check("ip with port", BypassTarget.parse("192.0.2.7:22") == BypassTarget(host: "192.0.2.7", port: 22))
+check("ip is ip", BypassTarget.parse("192.0.2.7")?.isIP == true)
+check("443 and 8443 use TLS", BypassTarget.parse("a.example")!.usesTLS && BypassTarget.parse("a.example:8443")!.usesTLS)
+check("22 uses TCP", !BypassTarget.parse("192.0.2.7:22")!.usesTLS)
+// 這個字串會進跳板主機的 shell —— 任何能逃逸的字元都要擋下。
+check("rejects shell metacharacters", BypassTarget.parse("a.example;rm -rf /") == nil)
+check("rejects command substitution", BypassTarget.parse("$(id).example") == nil)
+check("rejects quotes", BypassTarget.parse("a'.example") == nil)
+check("rejects spaces", BypassTarget.parse("a example") == nil)
+check("rejects cidr", BypassTarget.parse("192.0.2.0/24") == nil)
+check("rejects bad port", BypassTarget.parse("a.example:70000") == nil)
+check("rejects bad ip", BypassTarget.parse("192.0.2.999") == nil)
+check("rejects single label", BypassTarget.parse("localhost") == nil)
+
+print("BypassPolicy")
+check("WARP on: WARP works → WARP", BypassPolicy.choose(warpOn: true, direct: true, warp: true, relay: true) == .warp)
+check("WARP on: WARP fails, direct known good → direct (becomes WARP exclusion)",
+      BypassPolicy.choose(warpOn: true, direct: true, warp: false, relay: true) == .direct)
+check("WARP on: WARP fails, direct unknown → try direct (exclude, measure next round)",
+      BypassPolicy.choose(warpOn: true, direct: nil, warp: false, relay: true) == .direct)
+check("WARP on: WARP and direct both fail → nothing (relay is useless under WARP)",
+      BypassPolicy.choose(warpOn: true, direct: false, warp: false, relay: true) == nil)
+check("WARP on: WARP unmeasured → keep", BypassPolicy.choose(warpOn: true, direct: true, warp: nil, relay: true) == nil)
+check("WARP off: direct first", BypassPolicy.choose(warpOn: false, direct: true, warp: nil, relay: true) == .direct)
+check("WARP off: blocked → relay", BypassPolicy.choose(warpOn: false, direct: false, warp: nil, relay: true) == .relay)
+check("WARP off ignores stale WARP result", BypassPolicy.choose(warpOn: false, direct: false, warp: true, relay: nil) == nil)
+check("nothing works → no decision (keep)", BypassPolicy.choose(warpOn: false, direct: false, warp: nil, relay: false) == nil)
+check("relay unmeasured is not a no", BypassPolicy.choose(warpOn: false, direct: false, warp: nil, relay: nil) == nil)
+check("private ignorable", BypassPolicy.ignorable("192.168.20.1") && BypassPolicy.ignorable("10.20.1.1"))
+check("tailnet ignorable", BypassPolicy.ignorable("100.64.0.77"))
+check("public not ignorable", !BypassPolicy.ignorable("192.0.2.7"))
+check("v6 ignorable for now", BypassPolicy.ignorable("2001:db8::1"))
+
+print("Bypass.sanitize")
+do {
+    typealias E = Bypass.Entry
+    let state: Bypass.State = ["net": [
+        "a.example": E(host: "a.example", port: 443, source: "watch", off: "direct", on: "relay"),
+        "gone.example": E(host: "gone.example", port: 443, source: "watch", off: "relay"),
+        "192.0.2.7": E(host: "192.0.2.7", port: 443, source: "passive", off: nil, on: "relay"),
+        "192.0.2.8": E(host: "192.0.2.8", port: 443, source: "passive", off: "relay", on: "relay"),
+    ]]
+    let out = Bypass.sanitize(state, watchKeys: ["a.example"])["net"] ?? [:]
+    check("watch target removed from list is dropped", out["gone.example"] == nil)
+    check("WARP-on relay decision voided", out["a.example"]?.on == nil && out["a.example"]?.off == "direct")
+    check("passive learned only under WARP is dropped", out["192.0.2.7"] == nil)
+    check("passive keeps WARP-off decision, loses WARP-on", out["192.0.2.8"]?.off == "relay" && out["192.0.2.8"]?.on == nil)
+    check("empty network removed", Bypass.sanitize(["n": ["x": E(host: "x", port: 443, source: "watch")]], watchKeys: []).isEmpty)
+}
+
+print("TCPDumpLine")
+do {
+    let local = "192.168.20.101"
+    let syn = "1765800000.100000 IP 192.168.20.101.54321 > 192.0.2.7.443: Flags [S], seq 1, win 65535, length 0"
+    let synack = "1765800000.130000 IP 192.0.2.7.443 > 192.168.20.101.54321: Flags [S.], seq 9, ack 2, length 0"
+    let rst = "1765800000.200000 IP 192.0.2.7.443 > 192.168.20.101.54321: Flags [R.], seq 10, ack 2, length 0"
+    let serverSyn = "1765800000.300000 IP 198.51.100.9.40000 > 192.168.20.101.22: Flags [S], seq 1, length 0"
+    check("outgoing SYN", TCPDumpLine.parse(syn, local: local) == TCPEvent(kind: .synOut, remote: "192.0.2.7", port: 443, at: 1765800000.1))
+    check("incoming SYN-ACK", TCPDumpLine.parse(synack, local: local)?.kind == .synAckIn)
+    check("incoming RST", TCPDumpLine.parse(rst, local: local) == TCPEvent(kind: .rstIn, remote: "192.0.2.7", port: 443, at: 1765800000.2))
+    check("inbound SYN to us is not ours to judge", TCPDumpLine.parse(serverSyn, local: local) == nil)
+    check("garbage", TCPDumpLine.parse("tcpdump: listening on en7", local: local) == nil)
+    check("ipv6 skipped", TCPDumpLine.parse("1.0 IP6 ::1.1 > ::2.2: Flags [S], seq 1", local: local) == nil)
+}
+
+print("PassiveTracker")
+do {
+    func ev(_ k: TCPEvent.Kind, _ t: TimeInterval, ip: String = "192.0.2.7", port: Int = 443) -> TCPEvent {
+        TCPEvent(kind: k, remote: ip, port: port, at: t)
+    }
+    var tr = PassiveTracker()
+    var got: PassiveCandidate?
+    // SNI 過濾的樣子:SYN → SYN-ACK → (ClientHello) → RST,連續三次。
+    for i in 0..<3 {
+        let t = Double(i) * 10
+        _ = tr.feed(ev(.synOut, t))
+        _ = tr.feed(ev(.synAckIn, t + 0.03))
+        got = tr.feed(ev(.rstIn, t + 0.1))
+        if i < 2 { check("reset #\(i + 1) not yet a candidate", got == nil) }
+    }
+    check("third handshake reset → candidate", got == PassiveCandidate(ip: "192.0.2.7", port: 443, reason: .reset))
+
+    var normal = PassiveTracker()
+    var any = false
+    for i in 0..<5 {
+        let t = Double(i) * 100
+        _ = normal.feed(ev(.synOut, t))
+        _ = normal.feed(ev(.synAckIn, t + 0.03))
+        if normal.feed(ev(.rstIn, t + 30)) != nil { any = true }   // 用了 30 秒才關:正常的關閉
+    }
+    check("late RST (normal close) never a candidate", !any)
+
+    var spread = PassiveTracker()
+    var spreadHit = false
+    for i in 0..<3 {
+        let t = Double(i) * 700   // 超過記憶時間,不累計
+        _ = spread.feed(ev(.synOut, t))
+        if spread.feed(ev(.rstIn, t + 0.1)) != nil { spreadHit = true }
+    }
+    check("resets far apart don't accumulate", !spreadHit)
+
+    var bh = PassiveTracker()
+    _ = bh.feed(ev(.synOut, 0, port: 22))
+    _ = bh.feed(ev(.synOut, 1, port: 22))
+    check("SYN retransmit x3 → timeout candidate", bh.feed(ev(.synOut, 3, port: 22)) == PassiveCandidate(ip: "192.0.2.7", port: 22, reason: .timeout))
+    var ok = PassiveTracker()
+    _ = ok.feed(ev(.synOut, 0))
+    _ = ok.feed(ev(.synOut, 1))
+    _ = ok.feed(ev(.synAckIn, 1.5))
+    check("SYN-ACK clears the retransmit count", ok.feed(ev(.synOut, 2)) == nil)
+}
 
 finish()

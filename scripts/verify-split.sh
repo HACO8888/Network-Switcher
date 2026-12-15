@@ -338,6 +338,45 @@ fi
 echo ""
 
 # ── Tailscale ───────────────────────────────────────────────────────────
+category "WireGuard(helper 管理)"
+
+# 官方 App 一次只能跑一條(第二條是黑洞),要同時開好幾條得交給 helper。
+# 這裡只驗「該開的有開、而且最近握過手」—— 介面在不代表通,WireGuard 沒有連線狀態,
+# 只有最後一次握手;超過三分鐘沒握手,對端多半已經收不到我們。
+if [[ -S "$SOCKET" ]]; then
+	WG_LINES="$(printf 'wg-list\n' | nc -U "$SOCKET" 2>/dev/null | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("ERR"); sys.exit(0)
+for t in d.get("tunnels", []):
+    if not t.get("enabled"):
+        continue
+    print("\t".join([t.get("name", t["slug"]), t.get("interface") or "-",
+                     str(t.get("handshakeAge", -1)), " ".join(t.get("routes", []))]))
+' 2>/dev/null)"
+	if [[ "$WG_LINES" == "ERR" ]]; then
+		item; log_error "助手的 wg-list 沒有回應"
+	elif [[ -z "$WG_LINES" ]]; then
+		item; log_info "沒有開著的隧道"
+	else
+		while IFS=$'\t' read -r name iface age routes; do
+			if [[ "$iface" == "-" ]]; then
+				item; log_error "${name}:該開著卻沒有介面"
+			elif [[ "$age" -ge 0 && "$age" -lt 180 ]]; then
+				item; log_success "${name} ${_CLI_GRAY}(${iface},握手 ${age} 秒前)${_CLI_NC}"
+			else
+				item; log_warn "${name} ${_CLI_GRAY}(${iface})${_CLI_NC} 三分鐘內沒有握手 — 沒流量時正常,有流量就是對端收不到"
+			fi
+		done <<<"$WG_LINES"
+	fi
+else
+	item; log_warn "助手沒在跑,跳過"
+fi
+
+echo ""
+
 category "Tailscale"
 
 if ! command -v tailscale >/dev/null 2>&1 && [[ ! -x /usr/local/bin/tailscale ]]; then
@@ -380,6 +419,39 @@ print(d.get("BackendState", "?"), d.get("MagicDNSSuffix") or "-", (d.get("Self")
 	fi
 	if [[ -e /etc/resolver/ts.net ]]; then
 		item; log_warn "有手寫的 ${_CLI_BLUE}/etc/resolver/ts.net${_CLI_NC} — 會跟 Tailscale 自己的管理打架"
+	fi
+
+	# Running 不代表資料平面活著:DERP 全斷時 BackendState 照樣是 Running,
+	# 只有 Health 會出現「could not connect to the ... relay server」。
+	TS_HEALTH="$("$TS" status --json 2>/dev/null | python3 -c '
+import json, sys
+try:
+    h = json.load(sys.stdin).get("Health") or []
+except Exception:
+    h = ["讀不到"]
+print(len(h)); [print(x[:110]) for x in h]
+' 2>/dev/null)"
+	if [[ "${TS_HEALTH%%$'\n'*}" == "0" ]]; then
+		item; log_success "沒有健康警告"
+	else
+		item; log_error "健康警告:${_CLI_YELLOW}$(printf '%s' "$TS_HEALTH" | sed -n 2p)${_CLI_NC}"
+	fi
+
+	# WARP 連著時,DERP 必須在排除清單上 —— tailscaled 綁實體介面連 DERP,
+	# 沒排除的會被 WARP 在 socket 層直接拒絕,跳板也接不到(2026-12-15 實測)。
+	if [[ "$WARP_STATUS" == *Connected* ]]; then
+		DERP_ALL="$(derp_node_ips | sort -u)"
+		if [[ -n "$DERP_ALL" ]]; then
+			WARP_EXCL=",$(warp-cli tunnel ip list 2>/dev/null | awk 'NR>1 {print $1}' | sed 's#/32$##' | paste -sd, -),"
+			MISSING=0
+			while read -r ip; do [[ "$WARP_EXCL" == *",$ip,"* ]] || MISSING=$((MISSING + 1)); done <<<"$DERP_ALL"
+			TOTAL="$(printf '%s\n' "$DERP_ALL" | wc -l | tr -d ' ')"
+			if [[ "$MISSING" == 0 ]]; then
+				item; log_success "DERP ${TOTAL} 個節點都在 WARP 排除清單上"
+			else
+				item; log_error "DERP 有 ${MISSING}/${TOTAL} 個節點沒排除 — WARP 開著時連不上"
+			fi
+		fi
 	fi
 fi
 

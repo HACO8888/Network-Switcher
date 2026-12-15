@@ -125,6 +125,55 @@ enum Relay {
         return found.sorted()
     }
 
+    static let derpCachePath = "\(stateDir)/derp-nodes.txt"
+
+    /// derp-map 上所有節點的位址(IPv4 與 IPv6),給 WARP 排除清單用。
+    ///
+    /// 為什麼要排除 DERP:WARP 對**綁實體介面**、目的地又不在排除清單上的連線,
+    /// 是在 socket 層直接拒絕的(2026-12-15 實測 `connect ... Connection refused`,1 ms)——
+    /// 連封包都還沒產生,sshuttle 的 pf 重導根本接不到。tailscaled 連 DERP 正是綁實體介面,
+    /// 所以 WARP 開著時「開跳板」救不了 DERP,唯一的路是排除它、讓它直連。
+    ///
+    /// 讀不到 derp-map(Tailscale 沒開、CLI 卡住)時回傳上一次存下的清單。
+    /// 回空的話,WARP 調和會把「這輪沒看到」當成「不再需要」而把排除整批刪掉 ——
+    /// 偏偏 Tailscale 剛重開、最需要 DERP 的那一刻 derp-map 最常讀不到。
+    static func derpAddresses() -> [String] {
+        if let ts = tailscalePath {
+            let result = run(ts, ["debug", "derp-map"], timeout: 15)
+            if result.status == 0, let fresh = parseDERPAddresses(result.out), !fresh.isEmpty {
+                let text = fresh.joined(separator: "\n") + "\n"
+                if (try? String(contentsOfFile: derpCachePath, encoding: .utf8)) != text {
+                    try? FileManager.default.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
+                    try? text.write(toFile: derpCachePath, atomically: true, encoding: .utf8)
+                }
+                return fresh
+            }
+        }
+        let cached = (try? String(contentsOfFile: derpCachePath, encoding: .utf8)) ?? ""
+        return cached.split(separator: "\n").map(String.init).filter { Prefix($0) != nil }
+    }
+
+    /// nil = 不是 derp-map 的 JSON。抽出來給測試釘住。
+    static func parseDERPAddresses(_ json: String) -> [String]? {
+        guard let data = json.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let regions = root["Regions"] as? [String: Any]
+        else { return nil }
+        var found: Set<String> = []
+        for (_, value) in regions {
+            guard let region = value as? [String: Any],
+                  let nodes = region["Nodes"] as? [[String: Any]] else { continue }
+            for node in nodes {
+                for key in ["IPv4", "IPv6"] {
+                    if let ip = node[key] as? String, let p = Prefix(ip) {
+                        found.insert(p.normalized)
+                    }
+                }
+            }
+        }
+        return found.sorted()
+    }
+
     /// Tailscale 現在好不好 — 選單靠這個顯示,不必使用者自己去開 Tailscale 看。
     ///
     /// `Health` 是 Tailscale 自己的健康警告清單。控制平面或 DERP 被擋時
@@ -164,7 +213,7 @@ enum Relay {
     static func refreshDERPRoutes() -> Int {
         let derp = derpRoutes()
         guard !derp.isEmpty else { return 0 }
-        var current = Set(routes())
+        var current = Set(staticRoutes())
         let before = current.count
         current.formUnion(derp)
         guard current.count != before else { return 0 }
@@ -224,7 +273,19 @@ enum Relay {
             toFile: path, atomically: true, encoding: .utf8)
     }
 
-    static func routes() -> [String] { readList(routesPath, seed: seedRoutes) }
+    /// 種子、DERP、手動加的 —— 也就是會寫回 relay-routes.txt 的那份。
+    ///
+    /// 改清單的地方(加路由、補 DERP、探測)一定要用這個,不能用 routes():
+    /// routes() 併了自動繞道的路由,拿它去寫檔的話,自動學到的位址會被寫成「手動」,
+    /// 從此不受期限與重測管理,也不再標示「自動」—— 一次寫入就永久化一個可能是誤判的結果。
+    static func staticRoutes() -> [String] { readList(routesPath, seed: seedRoutes) }
+
+    /// sshuttle 實際導的:固定的加上自動繞道判定要繞的。
+    static func routes() -> [String] {
+        var merged = staticRoutes()
+        for r in Bypass.relayRoutes() where !merged.contains(r) { merged.append(r) }
+        return merged
+    }
     static func watchList() -> [String] { readList(watchPath, seed: seedWatch) }
 
     static func mode() -> RelayMode {
@@ -421,56 +482,10 @@ enum Relay {
 
     // MARK: - 探測
     //
-    // 對監看清單上的目標同時試直連與經跳板。
-    // 直連失敗、跳板成功 → 該主機的位址加進路由表。
-    //
-    // 這不是「看見所有流量」— 那需要 NetworkExtension 與簽章。
-    // 它只處理你指定監看的目標。
-
-    /// 直連能不能完成 TLS 握手。被 reset 就代表被擋。
-    private static func reachableDirectly(_ host: String) -> Bool {
-        let probe = run("/usr/bin/curl", [
-            "-sS", "--max-time", "6", "-o", "/dev/null", "-w", "%{http_code}",
-            "https://\(host)/",
-        ])
-        let code = Int(probe.out.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-        return code > 0
-    }
-
-    private static func addresses(of host: String) -> [String] {
-        let dig = run("/usr/bin/dig", ["+short", "+time=3", "+tries=1", host, "A"])
-        return dig.out.split(separator: "\n")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { $0.range(of: #"^\d+\.\d+\.\d+\.\d+$"#, options: .regularExpression) != nil }
-    }
-
-    /// 回傳這輪新增了哪些路由。
-    @discardableResult
-    static func probe() -> [String] {
-        // 探測必須看「真正的直連」結果,所以先把跳板收掉。
-        let previous = mode()
-        if previous != .off { stop() }
-        defer { if previous != .off { start(previous) } }
-
-        var current = Set(routes())
-        var added: [String] = []
-
-        for host in watchList() where !reachableDirectly(host) {
-            for ip in addresses(of: host) {
-                let route = "\(ip)/32"
-                // 已經被某條種子路由涵蓋的就不重複加。
-                let covered = current.contains(route)
-                    || current.contains { $0.hasSuffix("/24") && ip.hasPrefix(String($0.dropLast(5))) }
-                if !covered {
-                    current.insert(route)
-                    added.append(route)
-                }
-            }
-        }
-
-        if !added.isEmpty { writeList(routesPath, current.sorted()) }
-        return added
-    }
+    // 監看清單上的目標由 Bypass(逐目標自動繞道)負責量測與落地。
+    // 原本這裡的 probe() 只會「直連不通就加進跳板」:不分 WARP 開關(WARP 開著時
+    // 量到的是 WARP 不是直連)、只加不撤(網路解除封鎖之後永遠回不來),
+    // 而且直接寫進手動路由 —— 三件事 Bypass 都改掉了。
 
     // MARK: - 管理路由與監看清單
     //
@@ -487,9 +502,10 @@ enum Relay {
     static func classified() -> [String: Any] {
         let seeds = Set(seedRoutes)
         let derp = Set(derpRoutes())
+        let manual = Set(staticRoutes())
         let items: [[String: String]] = routes().map { route in
             let kind = seeds.contains(route) ? "seed"
-                : (derp.contains(route) ? "derp" : "custom")
+                : (derp.contains(route) ? "derp" : (manual.contains(route) ? "custom" : "auto"))
             return ["cidr": route, "kind": kind]
         }
         let watchSeeds = Set(seedWatch)
@@ -508,7 +524,7 @@ enum Relay {
         guard cidr.range(of: cidrPattern, options: .regularExpression) != nil else {
             return ["ok": false, "error": "格式要像 10.0.0.0/8 或 1.2.3.4"]
         }
-        var list = Set(routes())
+        var list = Set(staticRoutes())
         guard !list.contains(cidr) else { return classified() }
         list.insert(cidr)
         writeList(routesPath, list.sorted())
@@ -525,7 +541,12 @@ enum Relay {
         // DERP 刪得掉 —— 只有在跳板重開時才會補回來,而那只發生在
         // 判定這個網路會擋的時候。硬性擋下的話,換到不擋的網路之後
         // 那些舊節點就永遠清不掉了。
-        var list = Set(routes())
+        // 自動繞道加的:不能直接刪(下一輪又會被判回來),改成「這段時間內不要再自動加」。
+        if Bypass.relayRoutes().contains(cidr), !staticRoutes().contains(cidr) {
+            return Bypass.suppress(cidr) ? classified()
+                : ["ok": false, "error": "\(cidr) 是自動繞道的路由,但找不到對應的判斷紀錄"]
+        }
+        var list = Set(staticRoutes())
         guard list.remove(cidr) != nil else { return ["ok": false, "error": "路由表上沒有 \(cidr)"] }
         writeList(routesPath, list.sorted())
         Log.write("路由 -\(cidr)")
@@ -549,17 +570,17 @@ enum Relay {
     }
 
     static func addWatch(_ host: String) -> [String: Any] {
-        let clean = host.trimmingCharacters(in: .whitespaces).lowercased()
-        guard clean.range(of: #"^[a-z0-9]([a-z0-9\-\.]*[a-z0-9])?$"#,
-                          options: .regularExpression) != nil else {
-            return ["ok": false, "error": "網域格式不正確"]
+        // 跟 Bypass 用同一支解析:監看目標會被拼進跳板主機上的 shell 指令,格式檢查只能有一份。
+        guard let target = BypassTarget.parse(host) else {
+            return ["ok": false, "error": "格式要像 example.com、example.com:8443 或 192.0.2.7:22"]
         }
+        let clean = target.key
         var list = watchList()
         if !list.contains(clean) {
             list.append(clean)
             writeList(watchPath, list)
         }
-        let added = probe()
+        let added = Bypass.evaluate(reason: "新增監看", force: true, only: clean)
         var out = status()
         out["added"] = added
         out["blocked"] = !added.isEmpty

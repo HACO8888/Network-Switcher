@@ -7,11 +7,17 @@ import Foundation
 /// 沒有逾時的話 `readDataToEndOfFile()` 會一直等下去,而 socket 伺服器是
 /// 單執行緒序列處理的 —— 一個卡住的子行程等於整支 helper 停止回應,
 /// 連「切回原始狀態」都下不了。這正是最需要它還活著的時候。
+/// - Parameter env: 併進 helper 自己的環境變數(不是取代)。wireguard-go 靠
+///   `WG_TUN_NAME_FILE` 告訴我們它實際拿到哪個 utun —— macOS 上沒辦法指定名稱。
 @discardableResult
-func run(_ path: String, _ args: [String], timeout: TimeInterval = 30) -> (status: Int32, out: String) {
+func run(_ path: String, _ args: [String], timeout: TimeInterval = 30,
+         env: [String: String] = [:]) -> (status: Int32, out: String) {
     let task = Process()
     task.executableURL = URL(fileURLWithPath: path)
     task.arguments = args
+    if !env.isEmpty {
+        task.environment = ProcessInfo.processInfo.environment.merging(env) { _, new in new }
+    }
     let pipe = Pipe()
     task.standardOutput = pipe
     task.standardError = pipe

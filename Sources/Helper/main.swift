@@ -229,11 +229,18 @@ func serve() {
         if client < 0 { continue }
         // config-set 的酬載含 URL 與主機位址,256 會被截斷 ——
         // 截斷之後指令仍然「格式正確」,只是值少了一截,錯得很安靜。
-        var buf = [UInt8](repeating: 0, count: 4096)
-        let n = read(client, &buf, buf.count)
-        let line = n > 0
-            ? String(decoding: buf[0..<n], as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            : ""
+        //
+        // wg-import 帶整份 WireGuard 設定(base64 之後再大三分之一),而一次 read()
+        // 不保證拿到全部 —— 讀到換行為止,上限 64 KB。
+        var data = [UInt8]()
+        var buf = [UInt8](repeating: 0, count: 8192)
+        while data.count < 65536 {
+            let n = read(client, &buf, buf.count)
+            if n <= 0 { break }
+            data.append(contentsOf: buf[0..<n])
+            if data.last == 0x0A { break }
+        }
+        let line = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         let parts = line.split(separator: " ", maxSplits: 1).map(String.init)
 
         switch parts.first {
@@ -265,8 +272,23 @@ func serve() {
             reply(client, Relay.addWatch(parts[1]))
         case "relay-probe":
             var out = Relay.status()
-            out["added"] = Relay.probe()
+            out["added"] = Bypass.evaluate(reason: "手動重測", force: true)
             reply(client, out)
+        case "wg-list":
+            reply(client, WireGuard.list())
+        case "wg-import" where parts.count == 2:
+            reply(client, WireGuard.importConfig(parts[1]))
+        case "wg-up" where parts.count == 2 && WireGuard.valid(parts[1]):
+            if let problem = WireGuard.up(parts[1]) {
+                reply(client, ["ok": false, "error": problem])
+            } else {
+                reply(client, WireGuard.list())
+            }
+        case "wg-down" where parts.count == 2 && WireGuard.valid(parts[1]):
+            WireGuard.down(parts[1])
+            reply(client, WireGuard.list())
+        case "wg-delete" where parts.count == 2:
+            reply(client, WireGuard.delete(parts[1]))
         default:
             reply(client, ["ok": false, "error": "指令格式錯誤"])
         }
@@ -290,6 +312,8 @@ Upstream.reconcile()
 // 讓 DHCP 跑完、介面拿到位址,免得套用到一個還沒準備好的服務上。
 DNSMode.startWatching {
     DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
+        // WARP 連上/斷開本身就是網路變更 —— 快取裡的 WARP 狀態此刻必定過時。
+        WARP.invalidateState()
         reapplySavedMode(reason: "網路變更")
         // 換網路是最需要重新判斷的時刻。不強制重測 —— 清單上已知的網路
         // 直接套用,才不會每次插拔網路線都先卡好幾秒的偵測。
@@ -297,6 +321,8 @@ DNSMode.startWatching {
         // VPN 上下線也會走到這裡 —— 新建的 WireGuard 設定第一次連線前就該被排除,
         // 不然它的第一次握手會被包進 WARP。
         WARP.reconcile(reason: "網路變更")
+        // 換網路 = 換一份判斷(依實體網路記)。WARP 開關也算 —— 候選路不同。
+        Bypass.evaluate(reason: "網路變更")
     }
 }
 
@@ -324,6 +350,11 @@ Thread.detachNewThread {
         RelayAuto.repairRedirectIfBroken()
         // WARP 排除清單每分鐘對一次。沒有差異時只讀不寫,不會打擾 WARP。
         WARP.reconcile(reason: "定期自檢")
+        // helper 管理的 WireGuard:掉了重開;路由重疊時重新挑活著的那條 ——
+        // Tailscale 或 WARP 一變,哪條活著就可能跟著變。
+        WireGuard.supervise()
+        // 逐目標自動繞道:被動偵測每分鐘處理一批候選,主動量測每十分鐘一輪。
+        Bypass.tick()
     }
 }
 
@@ -346,5 +377,10 @@ Thread.detachNewThread {
 DispatchQueue.global().async {
     Relay.stop()
     Relay.restoreSavedMode()
+}
+// 跟跳板分開一條佇列:跳板的啟動在 auto 政策下要跑完整偵測(十幾秒),
+// WireGuard 不該排在它後面等。
+DispatchQueue.global().async {
+    WireGuard.restore()
 }
 serve()

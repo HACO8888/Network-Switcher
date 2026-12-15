@@ -190,6 +190,12 @@ if command -v sshuttle >/dev/null; then
 else
 	echo "  ⚠ 沒有 sshuttle,跳板功能不可用。裝法:brew install sshuttle"
 fi
+# helper 以 root 執行,PATH 裡沒有 Homebrew —— 所以照 helper 找的那兩個位置檢查,不靠 command -v。
+if [ -x /opt/homebrew/bin/wireguard-go ] || [ -x /usr/local/bin/wireguard-go ]; then
+	echo "  ✓ wireguard-go(可同時開多條 WireGuard)"
+else
+	echo "  ⚠ 沒有 wireguard-go,多條 WireGuard 不可用。裝法:brew install wireguard-tools wireguard-go"
+fi
 
 echo "→ 安裝 App"
 rm -rf "/Applications/Network Switcher.app"
