@@ -169,16 +169,19 @@ enum Bypass {
     /// 原本是拼 `curl` 與 `bash -c '</dev/tcp/…'`。Alpine、容器、NAS 常常兩個都沒有,
     /// 那時每個目標都回「不通」,自動繞道從此不會選跳板 —— 而且沒有任何錯誤訊息。
     ///
+    /// 整批有一個總期限。`create_connection` 的逾時是**每個位址**各算一次,一個有四個位址的網站
+    /// 就要等 24 秒,而外面的 SSH 只等 40 秒 —— 幾個不通的目標就能讓整批連同通的一起作廢。
+    ///
     /// 有 ssl 模組就握完 TLS(帶 SNI、不驗憑證,跟本機那邊用 `curl -k` 量的是同一件事);
     /// 沒有的話(精簡版 python)退而求其次只看 TCP 連不連得上。
     static let remoteProbe = """
-        import socket, sys, threading
+        import os, socket, sys, threading, time
         try:
             import ssl
         except ImportError:
             ssl = None
+        done = {}
         def probe(i, host, port, tls):
-            ok = 0
             try:
                 s = socket.create_connection((host, int(port)), 6)
                 s.settimeout(6)
@@ -188,14 +191,21 @@ enum Bypass {
                     c.verify_mode = ssl.CERT_NONE
                     s = c.wrap_socket(s, server_hostname=host)
                 s.close()
-                ok = 1
+                done[i] = 1
             except Exception:
                 pass
-            sys.stdout.write("R %d %d\\n" % (i, ok))
-            sys.stdout.flush()
-        jobs = [threading.Thread(target=probe, args=[i] + a.rsplit(",", 2)) for i, a in enumerate(sys.argv[1:])]
-        for j in jobs: j.start()
-        for j in jobs: j.join()
+        targets = [a.rsplit(",", 2) for a in sys.argv[1:]]
+        deadline = time.time() + 8
+        for i, a in enumerate(targets):
+            j = threading.Thread(target=probe, args=[i] + a)
+            j.daemon = True
+            j.start()
+        while len(done) < len(targets) and threading.active_count() > 1 and time.time() < deadline:
+            time.sleep(0.05)
+        for i in range(len(targets)):
+            print("R %d %d" % (i, done.get(i, 0)))
+        sys.stdout.flush()
+        os._exit(0)
 
         """
 
