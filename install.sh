@@ -64,11 +64,12 @@ rm -rf "/Applications/DNS Switcher.app"
 
 echo "→ 釘住上游 IP(避免轉發器要靠自己解析自己)"
 DOH_IP="$DOH_IP" DOH_HOST="$DOH_HOST" python3 - <<'PYEOF'
-import os, pathlib
+import ipaddress, os, pathlib
+# 內容要跟 helper 的 Upstream.pinned 一字不差,不然每裝一次兩邊就互相改寫一次。
 BEGIN, END = "# >>> network-switcher >>>", "# <<< network-switcher <<<"
 block = f"""{BEGIN}
 # 轉發器啟動時系統 DNS 已指向它自己,解析上游主機名會死鎖。
-# 這幾行把上游 IP 釘死,打斷這個循環。伺服器換 IP 時要一起改 config.sh。
+# 這一行把上游 IP 釘死,打斷這個循環。
 {os.environ['DOH_IP']}  {os.environ['DOH_HOST']}
 {END}"""
 p = pathlib.Path("/etc/hosts")
@@ -83,11 +84,18 @@ if OLD_BEGIN in text:
     text = head.rstrip("\n") + "\n" + tail.lstrip("\n")
     print("  已移除舊名稱的釘選區塊")
 
+try:
+    ipaddress.ip_address(os.environ["DOH_HOST"])
+    block = ""      # 端點直接寫 IP,沒有名稱要解析,不必釘
+except ValueError:
+    pass
+
 if BEGIN in text:
     head, rest = text.split(BEGIN, 1)
-    tail = rest.split(END, 1)[1] if END in rest else ""
-    text = head.rstrip("\n") + "\n" + block + tail
-else:
+    # 結尾標記不見了就只拿掉開頭那一行 —— 後面可能是使用者自己的內容,不能整段刪。
+    tail = rest.split(END, 1)[1] if END in rest else "\n" + rest.split("\n", 1)[-1]
+    text = head.rstrip("\n") + ("\n\n" + block if block else "") + tail
+elif block:
     text = text.rstrip("\n") + "\n\n" + block + "\n"
 p.write_text(text)
 print("  /etc/hosts 已更新")
@@ -125,41 +133,21 @@ daemon() { # $1=標籤  $2...=程式與參數
 	chown root:wheel "$plist"
 	chmod 644 "$plist"
 	launchctl bootout system "$plist" 2>/dev/null || true
-	launchctl bootstrap system "$plist"
-	echo "  ✓ $label"
+	# bootout 是非同步的,舊行程還沒收完就 bootstrap 會回 `5: Input/output error`。
+	# 在 set -e 底下那等於裝到一半退出 —— 舊的卸了、新的沒上,DNS 轉發器與 helper 都不在。
+	local try
+	for try in 1 2 3 4 5 6; do
+		if launchctl bootstrap system "$plist" 2>/dev/null; then
+			echo "  ✓ $label"
+			return 0
+		fi
+		sleep 1
+	done
+	echo "  ✗ $label 註冊失敗:launchctl bootstrap system $plist"
+	return 1
 }
 
-echo "→ 註冊背景服務"
-# loopback 別名要先於轉發器;轉發器有 KeepAlive,別名還沒好會自動重試。
-LOOPBACK_PLIST=/Library/LaunchDaemons/tw.haco.networkswitcher.loopback.plist
-cat > "$LOOPBACK_PLIST" <<'EOF'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-	<key>Label</key><string>tw.haco.networkswitcher.loopback</string>
-	<key>ProgramArguments</key>
-	<array>
-		<string>/sbin/ifconfig</string><string>lo0</string>
-		<string>alias</string><string>127.0.0.2</string><string>up</string>
-	</array>
-	<key>RunAtLoad</key><true/>
-</dict></plist>
-EOF
-chown root:wheel "$LOOPBACK_PLIST"; chmod 644 "$LOOPBACK_PLIST"
-launchctl bootout system "$LOOPBACK_PLIST" 2>/dev/null || true
-launchctl bootstrap system "$LOOPBACK_PLIST"
-echo "  ✓ tw.haco.networkswitcher.loopback"
-
-# 舊版還有一支綁 127.0.0.1 的 doh-haco。這次移除「挖地道」模式,
-# 一併卸掉 —— 留著會是一支沒有任何模式指向它的常駐行程。
-launchctl bootout system /Library/LaunchDaemons/tw.haco.networkswitcher.doh-haco.plist 2>/dev/null || true
-rm -f /Library/LaunchDaemons/tw.haco.networkswitcher.doh-haco.plist
-
-daemon tw.haco.networkswitcher.doh-world \
-	"$FWD" --listen 127.0.0.2 --upstream "$DOH_WORLD"
-
-daemon tw.haco.networkswitcher.helper /usr/local/libexec/networkswitcher-helper
-
+# 要在註冊 helper 之前寫好:helper 一起來就會讀,晚寫的話第一次安裝會看到「還沒設定跳板主機」。
 echo "→ 設定跳板"
 STATE="/Library/Application Support/Network Switcher"
 mkdir -p "$STATE"
@@ -196,6 +184,39 @@ if [ -x /opt/homebrew/bin/wireguard-go ] || [ -x /usr/local/bin/wireguard-go ]; 
 else
 	echo "  ⚠ 沒有 wireguard-go,多條 WireGuard 不可用。裝法:brew install wireguard-tools wireguard-go"
 fi
+
+echo "→ 註冊背景服務"
+# loopback 別名要先於轉發器;轉發器有 KeepAlive,別名還沒好會自動重試。
+LOOPBACK_PLIST=/Library/LaunchDaemons/tw.haco.networkswitcher.loopback.plist
+cat > "$LOOPBACK_PLIST" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+	<key>Label</key><string>tw.haco.networkswitcher.loopback</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/sbin/ifconfig</string><string>lo0</string>
+		<string>alias</string><string>127.0.0.2</string><string>up</string>
+	</array>
+	<key>RunAtLoad</key><true/>
+</dict></plist>
+EOF
+chown root:wheel "$LOOPBACK_PLIST"; chmod 644 "$LOOPBACK_PLIST"
+launchctl bootout system "$LOOPBACK_PLIST" 2>/dev/null || true
+launchctl bootstrap system "$LOOPBACK_PLIST"
+echo "  ✓ tw.haco.networkswitcher.loopback"
+
+# 舊版還有一支綁 127.0.0.1 的 doh-haco。這次移除「挖地道」模式,
+# 一併卸掉 —— 留著會是一支沒有任何模式指向它的常駐行程。
+launchctl bootout system /Library/LaunchDaemons/tw.haco.networkswitcher.doh-haco.plist 2>/dev/null || true
+rm -f /Library/LaunchDaemons/tw.haco.networkswitcher.doh-haco.plist
+
+# 備援上游是選填的:主要端點沒有回應時才用。
+FWD_ARGS=("$FWD" --listen 127.0.0.2 --upstream "$DOH_WORLD")
+[ -n "${DOH_FALLBACK:-}" ] && FWD_ARGS+=(--upstream "$DOH_FALLBACK")
+daemon tw.haco.networkswitcher.doh-world "${FWD_ARGS[@]}"
+
+daemon tw.haco.networkswitcher.helper /usr/local/libexec/networkswitcher-helper
 
 echo "→ 安裝 App"
 rm -rf "/Applications/Network Switcher.app"

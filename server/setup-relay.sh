@@ -1,7 +1,11 @@
 #!/bin/bash
 # 在跳板主機上跑這支 —— 把一台乾淨的 Linux 準備成 sshuttle 的跳板。
 #
-#   ssh root@你的主機 'bash -s' < server/setup-relay.sh "$(cat ~/.ssh/id_ed25519.pub)"
+# 平常不必自己跑,`./quick-install.sh` 會代勞。要單獨跑的話:
+#
+#   ssh root@你的主機 bash -s -- "$(cat ~/.ssh/id_ed25519.pub)" < server/setup-relay.sh
+#
+# 加 --keep-password 就只放金鑰、不關密碼登入。
 #
 # sshuttle 的需求其實只有兩個:能 SSH 進去、遠端有 python3。
 # 這支腳本負責的是「確認這兩件事成立」,以及把 SSH 收緊到只剩金鑰登入。
@@ -34,7 +38,16 @@ print_divider() {
 	fi
 }
 
-PUBKEY="${1:-}"
+KEEP_PASSWORD=0
+if [ "${1:-}" = "--keep-password" ]; then
+	KEEP_PASSWORD=1
+	shift
+fi
+# 要收「剩下的全部參數」,不能只收 $1:ssh 會把指令用空白接成一串再交給遠端的 shell 拆開,
+# 引號到不了這裡。只收 $1 的話拿到的是 `ssh-ed25519` 這幾個字 —— 原本就是這樣,
+# 於是寫進一行沒用的公鑰,接著看到 authorized_keys 不是空的就把密碼登入關掉,
+# 主機從此誰都進不去。
+PUBKEY="$*"
 
 echo ""
 print_divider "Network Switcher 跳板主機設定"
@@ -51,12 +64,12 @@ if command -v python3 >/dev/null 2>&1; then
 else
 	log_info "沒有 python3,安裝中…"
 	if command -v apt-get >/dev/null 2>&1; then
-		DEBIAN_FRONTEND=noninteractive apt-get update -qq &&
-			DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3
+		{ LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get update -qq &&
+			LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3; } >/dev/null
 	elif command -v dnf >/dev/null 2>&1; then
-		dnf install -y -q python3
+		dnf install -y -q python3 >/dev/null
 	elif command -v apk >/dev/null 2>&1; then
-		apk add --quiet python3
+		apk add --quiet python3 >/dev/null
 	else
 		log_error "認不出套件管理員,請自己裝 python3"
 		exit 1
@@ -71,12 +84,17 @@ log_info "設定 SSH 金鑰"
 if [ -z "$PUBKEY" ]; then
 	log_warn "沒有帶公鑰參數,跳過"
 	log_info "之後補:${_CLI_BLUE}ssh-copy-id root@這台${_CLI_NC}"
+elif ! printf '%s\n' "$PUBKEY" | ssh-keygen -lf /dev/stdin >/dev/null 2>&1; then
+	log_error "這不是一把有效的公鑰,什麼都沒改:${PUBKEY:0:40}"
+	exit 1
 else
 	mkdir -p ~/.ssh && chmod 700 ~/.ssh
 	touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys
 	if grep -qF "$PUBKEY" ~/.ssh/authorized_keys 2>/dev/null; then
 		log_success "這把金鑰已經在 authorized_keys 裡"
 	else
+		# 最後一行沒有換行的話,直接接上去會把兩把金鑰黏成一行,兩把都失效。
+		[ -s ~/.ssh/authorized_keys ] && [ -n "$(tail -c 1 ~/.ssh/authorized_keys)" ] && echo >> ~/.ssh/authorized_keys
 		printf '%s\n' "$PUBKEY" >> ~/.ssh/authorized_keys
 		log_success "金鑰已加入"
 	fi
@@ -89,7 +107,9 @@ fi
 echo ""
 log_info "收緊 SSH"
 SSHD_DROPIN=/etc/ssh/sshd_config.d/99-network-switcher.conf
-if [ -s ~/.ssh/authorized_keys ]; then
+if [ "$KEEP_PASSWORD" = 1 ]; then
+	log_info "先不關密碼登入,等確認金鑰登得進來再說"
+elif ssh-keygen -lf ~/.ssh/authorized_keys >/dev/null 2>&1; then
 	mkdir -p /etc/ssh/sshd_config.d
 	cat > "$SSHD_DROPIN" <<'EOF'
 # Network Switcher 跳板主機
@@ -110,7 +130,7 @@ EOF
 		log_warn "sshd 設定檢查沒過,已還原,維持原設定"
 	fi
 else
-	log_warn "authorized_keys 是空的,不動 SSH 設定"
+	log_warn "authorized_keys 裡沒有有效的金鑰,不動 SSH 設定"
 	log_info "先讓金鑰登入能用,再重跑這支腳本"
 fi
 
@@ -131,6 +151,7 @@ print_divider
 echo ""
 log_success "跳板主機準備完成"
 echo ""
+[ "$KEEP_PASSWORD" = 1 ] && exit 0
 echo -e "  回到 Mac,把這台填進 ${_CLI_BLUE}config.sh${_CLI_NC}:"
 echo -e "      ${_CLI_GRAY}RELAY_HOST=\"root@$(curl -s --max-time 5 https://api.ipify.org 2>/dev/null || echo '你的IP')\"${_CLI_NC}"
 echo ""

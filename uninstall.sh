@@ -11,7 +11,7 @@ echo "→ 把 DNS 交還 DHCP"
 	service="${service#\*}"
 	current="$(/usr/sbin/networksetup -getdnsservers "$service" 2>/dev/null | tr '\n' ' ')"
 	case "$current" in
-		*127.0.0.1*|*127.0.0.2*|*192.0.13.*)
+		*127.0.0.1*|*127.0.0.2*)
 			/usr/sbin/networksetup -setdnsservers "$service" Empty 2>/dev/null \
 				&& echo "  ✓ $service"
 			;;
@@ -37,6 +37,21 @@ for prefix in tw.haco.networkswitcher tw.haco.dnsswitcher; do
 	done
 done
 
+echo "→ 收掉跳板與 WireGuard"
+# 它們是獨立行程,helper 卸載後會繼續活著 —— 尤其 sshuttle,pf 規則會繼續重導流量,
+# 而且再也沒有人管得到它。要在刪掉 pidfile 與狀態目錄之前做。
+PIDFILE=/var/run/networkswitcher-sshuttle.pid
+if [ -f "$PIDFILE" ] && ps -p "$(cat "$PIDFILE")" -o command= 2>/dev/null | grep -q sshuttle; then
+	kill "$(cat "$PIDFILE")" && echo "  ✓ sshuttle"
+fi
+for f in /var/run/networkswitcher-wg/*.name; do
+	[ -f "$f" ] || continue
+	# 刪掉 UAPI socket,wireguard-go 會自己收掉介面結束。
+	rm -f "/var/run/wireguard/$(cat "$f").sock" && echo "  ✓ $(basename "$f" .name)"
+done
+grep -ls '^# networkswitcher wg ' /etc/resolver/* 2>/dev/null | while read -r f; do rm -f "$f"; done
+rm -rf /var/run/networkswitcher-wg
+
 echo "→ 還原 /etc/hosts"
 python3 - <<'PYEOF'
 import pathlib
@@ -48,7 +63,8 @@ removed = 0
 for BEGIN, END in MARKERS:
     while BEGIN in text:
         head, rest = text.split(BEGIN, 1)
-        tail = rest.split(END, 1)[1] if END in rest else ""
+        # 結尾標記不見了就只拿掉開頭那一行 —— 後面可能是使用者自己的內容。
+        tail = rest.split(END, 1)[1] if END in rest else rest.split("\n", 1)[-1]
         text = head.rstrip("\n") + "\n" + tail.lstrip("\n")
         removed += 1
 if removed:
@@ -62,7 +78,7 @@ echo "→ 移除檔案"
 rm -f /usr/local/libexec/networkswitcher-helper /usr/local/libexec/networkswitcher-forwarder \
       /usr/local/libexec/dnsswitcher-helper /usr/local/libexec/dnsswitcher-forwarder \
       /var/run/tw.haco.networkswitcher.sock /var/run/tw.haco.dnsswitcher.sock \
-      /var/run/networkswitcher-sshuttle.pid /var/run/dnsswitcher-sshuttle.pid
+      /var/run/networkswitcher-sshuttle.pid /var/run/networkswitcher-sshuttle.origin /var/run/dnsswitcher-sshuttle.pid
 rm -f /var/log/networkswitcher-*.log /var/log/networkswitcher-*.log.1 \
       /var/log/dnsswitcher-*.log /var/log/dnsswitcher-*.log.1
 rm -rf "/Applications/Network Switcher.app" "/Applications/DNS Switcher.app"
