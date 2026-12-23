@@ -22,6 +22,9 @@ enum Log {
         return f
     }()
 
+    /// 等已經送進佇列的訊息真的落地。主動退出前要叫,不然最後幾句會跟著行程消失。
+    static func flush() { queue.sync {} }
+
     static func write(_ message: String) {
         queue.async {
             let line = "\(stamp.string(from: Date()))  \(message)\n"

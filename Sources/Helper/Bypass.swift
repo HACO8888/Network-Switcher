@@ -27,6 +27,12 @@ enum Bypass {
     static let perRound = 20
     /// 被動學到的路由上限(每個實體網路)。誤判的代價是那些位址繞遠路,上限讓它有界。
     static let maxPassive = 64
+    /// 被動判準的版本。判準改過就加一,舊版學到的整批作廢 —— 它們是錯的判準學來的,
+    /// 不清掉的話,修好判準之後那六十幾個誤判還是會一直留在跳板上。
+    /// 2:改用四元組與序號認「握手階段」(見 PassiveTracker)。
+    static let detectorVersion = 2
+    /// 一個網域最多記幾個位址。大型服務每次解析都不同,要累積才導得全,但不能無限長。
+    static let maxAddresses = 16
     /// 主動檢查多久跑一輪。每分鐘的自檢只處理被動候選。
     static let activeInterval: TimeInterval = 10 * 60
 
@@ -45,6 +51,8 @@ enum Bypass {
         var checked: Double = 0
         /// 使用者在介面上刪掉自動路由:這段時間內不再自動加回來。
         var suppressedUntil: Double?
+        /// 被動學到的是用第幾版的判準。見 detectorVersion。
+        var detector: Int?
 
         func decision(warp: Bool) -> String? { warp ? on : off }
         var suppressed: Bool { (suppressedUntil ?? 0) > Date().timeIntervalSince1970 }
@@ -72,13 +80,20 @@ enum Bypass {
     ///   造成的(2026-12-15 實測:WARP 一開,被動偵測就把 8.8.8.8、1.1.1.1 這些
     ///   「SYN 一再沒有回應」的 DNS 伺服器導進跳板),不是網路擋。
     /// - WARP 開著時的「跳板」決定一律作廢:那時 sshuttle 的重導無效(見 BypassPolicy)。
-    static func sanitize(_ state: State, watchKeys: Set<String>) -> State {
+    /// - 被動學到的過期就丟,真的還被擋的話會再學到。原本**沒有任何東西**會讓它過期 ——
+    ///   主動重測只看監看清單 —— 所以文件寫的「24 小時重測」對它從來沒成立過,一次誤判就是永久。
+    ///   使用者手動移除的那種留到禁止期滿,不然會提早被加回來。
+    static func sanitize(_ state: State, watchKeys: Set<String>,
+                         now: Double = Date().timeIntervalSince1970) -> State {
         var out: State = [:]
         for (net, entries) in state {
             var kept: [String: Entry] = [:]
             for (k, e) in entries {
                 if e.source == "watch", !watchKeys.contains(k) { continue }
-                if e.source == "passive", e.off == nil { continue }
+                if e.source == "passive" {
+                    if e.off == nil || e.detector != detectorVersion { continue }
+                    if now - e.checked > recheckAfter, (e.suppressedUntil ?? 0) < now { continue }
+                }
                 var e = e
                 if e.source == "passive" { e.on = nil }
                 if e.on == BypassRoute.relay.rawValue { e.on = nil }
@@ -178,19 +193,34 @@ enum Bypass {
 
     // MARK: - 主動
 
-    private nonisolated(unsafe) static var lastActive: Date?
+    private static let lastActive = Locked<Date?>(nil)
     /// 上一輪主動量測時的網路識別(含 WARP)。跟現在不同就立刻重量,不等十分鐘 ——
     /// 網路變化的回呼不一定接得住(WARP 狀態有快取、回呼也可能撞上正在跑的一輪)。
-    private nonisolated(unsafe) static var lastEvaluatedKey: String?
+    private static let lastEvaluatedKey = Locked<String?>(nil)
+
+    /// 平行做完一批,順序照輸入。一個不通的目標要等滿 6 秒逾時,十一個排隊就是一分多鐘;
+    /// 那段時間 gate 被佔住,換網路的重新判斷整個被跳過。
+    private static func parallel<T, U>(_ items: [T], _ work: @escaping (T) -> U) -> [U] {
+        var out = [U?](repeating: nil, count: items.count)
+        let lock = NSLock()
+        DispatchQueue.concurrentPerform(iterations: items.count) { i in
+            let r = work(items[i])
+            lock.lock()
+            out[i] = r
+            lock.unlock()
+        }
+        return out.compactMap { $0 }
+    }
 
     /// - Parameter force: 不管期限,全部重量(使用者按「測試」或剛加監看目標)。
     @discardableResult
     static func evaluate(reason: String, force: Bool = false, only: String? = nil) -> [String] {
-        guard gate.try() else { return [] }
+        // 使用者按的要等到輪到它,不能因為背景剛好有一輪在跑就默默什麼都沒做。
+        if force { gate.lock() } else { guard gate.try() else { return [] } }
         defer { gate.unlock() }
         guard let id = RelayAuto.identity(), !id.interface.isEmpty else { return [] }
-        lastActive = Date()
-        lastEvaluatedKey = id.key
+        lastActive.value = Date()
+        lastEvaluatedKey.value = id.key
 
         var state = load()
         var net = state[id.physicalKey] ?? [:]
@@ -198,14 +228,29 @@ enum Bypass {
 
         let targets = Relay.watchList().compactMap(BypassTarget.parse)
             .filter { only == nil || $0.key == only }
-        let due = targets.filter { t in
+        let due = Array(targets.filter { t in
             guard let e = net[t.key] else { return true }
             return force || now - e.checked > recheckAfter || e.decision(warp: id.warp) == nil
-        }.prefix(perRound)
+        }.prefix(perRound))
+
+        // 正在繞的網域每一輪重新解析,新位址併進去。只記判斷當下那幾個的話,
+        // DNS 一輪替,連的就是沒被導的那個 —— 症狀是「明明在繞,卻時通時不通」。
+        let dueKeys = Set(due.map(\.key))
+        let relayed = targets.filter {
+            !dueKeys.contains($0.key) && !$0.isIP
+                && net[$0.key]?.decision(warp: id.warp) == BypassRoute.relay.rawValue
+        }
+        var refreshed = false
+        for (t, fresh) in zip(relayed, parallel(relayed) { resolveA($0.host) }) {
+            guard var e = net[t.key] else { continue }
+            let merged = mergeAddresses(old: e.addresses, fresh: fresh)
+            if merged != e.addresses { e.addresses = merged; net[t.key] = e; refreshed = true }
+        }
+        if refreshed { state[id.physicalKey] = net; save(state) }
         guard !due.isEmpty else { return applyRoutes(id) }
 
         // 已經被跳板導走的目標,直連量不到(pf 會把綁介面的探測也攔下來)。
-        // 期限到了要重量的,先把它們從跳板撤下來、重開一次跳板,量完再決定 ——
+        // 期限到了要重量的,先把它們的路由撤下來,量完再決定 ——
         // 不然被判成「要繞」的目標永遠證明不了自己已經不用繞。
         let static_ = Set(Relay.staticRoutes()).compactMap(Prefix.init)
         if Relay.runningPID != nil {
@@ -214,22 +259,22 @@ enum Bypass {
             let keep = current.subtracting(mine)
             if keep.count != current.count {
                 writeRoutes(keep.sorted())
-                ensureRelay(restart: true)
+                Relay.syncRoutes()
             }
         }
 
-        var results: [String: Entry] = [:]
-        var intercepted: Set<String> = []
-        for t in due {
+        let relayRunning = Relay.runningPID != nil
+        // nil = 還在種子 / DERP / 手動路由裡,pf 會攔,量到的是跳板不是直連 —— 不量、也不重新決定,
+        // 沿用舊的判斷。拿「直連沒量到」去重新選路,會把它判成跳板(實測 DERP 就這樣被誤判過)。
+        // WARP 開著時 pf 重導本來就無效,沒有攔截這回事。
+        let measured: [(key: String, entry: Entry?)] = parallel(due) { t in
             var e = net[t.key] ?? Entry(host: t.host, port: t.port, source: "watch")
-            e.addresses = resolveA(t.host)
-            // 還在種子 / DERP / 手動路由裡的,pf 會攔,量到的是跳板不是直連 —— 不量、也不重新決定,
-            // 沿用舊的判斷。拿「直連沒量到」去重新選路,會把它判成跳板(實測 DERP 就這樣被誤判過)。
-            // WARP 開著時 pf 重導本來就無效,沒有攔截這回事。
-            if !id.warp, Relay.runningPID != nil,
+            let addresses = resolveA(t.host)
+            // 這一次解不出來不代表沒有位址:清掉的話,正在繞的路由會跟著消失。
+            if !addresses.isEmpty { e.addresses = addresses }
+            if !id.warp, relayRunning,
                e.addresses.contains(where: { a in static_.contains { $0.contains(a) } }) {
-                intercepted.insert(t.key)
-                continue
+                return (t.key, nil)
             }
             if !id.warp {
                 e.direct = probeLocal(t, iface: id.interface)
@@ -239,18 +284,20 @@ enum Bypass {
             } else {
                 e.warp = probeLocal(t, iface: nil)
             }
-            results[t.key] = e
+            return (t.key, e)
         }
+        let results = Dictionary(measured.compactMap { m in m.entry.map { (m.key, $0) } },
+                                 uniquingKeysWith: { a, _ in a })
         // 跳板只在 WARP 關著時有用(見 BypassPolicy);直連已經通的也不必問,省一條 SSH。
         let needRelay = id.warp ? [] : due.filter { t in
             guard let e = results[t.key] else { return false }
             return e.direct != true
         }
-        let relayResults = probeRelay(Array(needRelay))
+        let relayResults = probeRelay(needRelay)
 
         var changed: [String] = []
-        for t in due where !intercepted.contains(t.key) {
-            var e = results[t.key]!
+        for t in due {
+            guard var e = results[t.key] else { continue }
             if let r = relayResults[t.key] { e.relay = r }
             // 排除之後實測直連也不通:撤掉排除,這個目標在 WARP 開著時沒有路可走。
             // 不撤的話它會一直佔著排除清單,而且以為自己是「直連」。
@@ -282,6 +329,12 @@ enum Bypass {
         return changed.isEmpty ? [] : added
     }
 
+    /// 新的排前面,舊的留著,總數有上限。內容沒變就原樣回傳(順序不同不算變)。
+    static func mergeAddresses(old: [String], fresh: [String]) -> [String] {
+        let new = fresh.filter { !old.contains($0) }
+        return new.isEmpty ? old : Array((new + old).prefix(maxAddresses))
+    }
+
     private static func fmt(_ b: Bool?) -> String { b.map { $0 ? "通" : "不通" } ?? "沒量" }
 
     // MARK: - 落地
@@ -309,35 +362,57 @@ enum Bypass {
         let plus = want.subtracting(current), minus = current.subtracting(want)
         if !plus.isEmpty { Log.write("自動繞道:跳板路由 +\(plus.sorted().joined(separator: " "))") }
         if !minus.isEmpty { Log.write("自動繞道:跳板路由 -\(minus.sorted().joined(separator: " "))") }
-        ensureRelay(restart: true)
+        ensureRelay()
         return want.subtracting(current).sorted()
     }
 
     /// 有自動繞道的路由,自動政策下就一定要有跳板。
     static func needsRelay() -> Bool { !relayRoutes().isEmpty }
 
-    /// sshuttle 只在啟動時讀路由,改了就得重開(Relay.addRoute 也是這樣做)。
-    private static func ensureRelay(restart: Bool) {
+    /// 路由變了之後讓跳板跟上:已經在跑就只換規則(不斷線),該開沒開就開,沒人需要就關。
+    private static func ensureRelay() {
+        // 整段拿著鎖,而且政策與判斷都在鎖內讀 —— 理由見 RelayAuto.evaluate。
+        Relay.processGate.lock()
+        defer { Relay.processGate.unlock() }
         switch Relay.policy() {
         case .off, .all:
             return   // 使用者釘死:關掉就是關掉;all 本來就全導
         case .smart:
-            if restart, Relay.runningPID != nil { Relay.start(.smart) }
+            Relay.syncRoutes()
         case .auto:
-            let need = needsRelay() || RelayAuto.currentVerdict() == "blocked"
-            if need {
-                if Relay.runningPID == nil || restart {
-                    if let problem = Relay.start(.smart) {
-                        WarnOnce.fire("bypass:relay", "!! 自動繞道:需要跳板但開不起來 — \(problem)")
-                    } else {
-                        WarnOnce.clear("bypass:relay")
-                    }
+            let verdict = RelayAuto.currentVerdict()
+            if needsRelay() || verdict == "blocked" {
+                if let problem = Relay.runningPID == nil ? Relay.start(.smart) : Relay.syncRoutes() {
+                    Relay.reportStartFailure("自動繞道:需要跳板但開不起來", problem)
                 }
             } else if Relay.runningPID != nil {
+                // 只有**確定**沒擋才收。判斷過期或還沒測過是「不知道」,收了等於猜它沒擋。
+                guard verdict == "open" else { Relay.syncRoutes(); return }
                 Relay.stop()
                 Log.write("自動繞道:沒有目標需要跳板,網路也沒擋 Tailscale,已關閉跳板")
             }
         }
+    }
+
+    /// 監看清單改過之後:不量測,只照現有的判斷重算路由。
+    static func refreshRoutes() {
+        guard let id = RelayAuto.identity() else { return }
+        gate.lock()
+        defer { gate.unlock() }
+        applyRoutes(id)
+    }
+
+    /// 使用者按「清除學到的」:這個網路上被動學到的全部丟掉,從頭來。
+    static func clearLearned() -> [String: Any] {
+        gate.lock()
+        defer { gate.unlock() }
+        var state = load()
+        let before = state.values.reduce(0) { $0 + $1.values.filter { $0.source == "passive" }.count }
+        for (net, entries) in state { state[net] = entries.filter { $0.value.source != "passive" } }
+        save(state)
+        Log.write("自動繞道:使用者清除被動學到的 \(before) 筆")
+        if let id = RelayAuto.identity() { applyRoutes(id) }
+        return Relay.classified()
     }
 
     /// 使用者在介面上刪掉一條自動路由:那個位址 24 小時內不再自動加回來。
@@ -388,8 +463,10 @@ enum Bypass {
         stopCapture()
         let p = Process()
         p.executableURL = URL(fileURLWithPath: tcpdump)
-        // 只要 SYN 與 RST:一般資料封包一個都不看,量少、也不碰到內容。
-        p.arguments = ["-l", "-n", "-tt", "-i", id.interface, "tcp[tcpflags] & (tcp-syn|tcp-rst) != 0"]
+        // 只要 SYN、FIN 與 RST:一般資料封包一個都不看,量少、也不碰到內容。
+        // `-S` 印絕對序號 —— 判斷「對方送過資料沒有」要拿 RST 的序號跟 SYN-ACK 的比。
+        p.arguments = ["-l", "-n", "-tt", "-S", "-i", id.interface,
+                       "tcp[tcpflags] & (tcp-syn|tcp-fin|tcp-rst) != 0"]
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = FileHandle.nullDevice
@@ -458,20 +535,27 @@ enum Bypass {
         var state = load()
         var net = state[id.physicalKey] ?? [:]
         let passiveCount = net.values.filter { $0.source == "passive" }.count
+        guard passiveCount < maxPassive else { return }
         let now = Date().timeIntervalSince1970
 
-        var toConfirm: [(PassiveCandidate, BypassTarget)] = []
-        for c in batch {
-            guard let t = BypassTarget.parse("\(c.ip):\(c.port)") else { continue }
-            if skip.contains(c.ip) || routed.contains(where: { $0.contains(c.ip) }) { continue }
-            if let e = net[t.key], e.suppressed || now - e.checked < 30 * 60 { continue }
-            // SYN 沒人回的那種,先自己再試一次:可能只是對方剛好掛了一下。
-            if c.reason == .timeout, probeLocal(BypassTarget(host: c.ip, port: c.port), iface: id.interface) {
-                continue
-            }
-            toConfirm.append((c, t))
+        let fresh = batch.compactMap { c -> (PassiveCandidate, BypassTarget)? in
+            guard let t = BypassTarget.parse("\(c.ip):\(c.port)") else { return nil }
+            if skip.contains(c.ip) || routed.contains(where: { $0.contains(c.ip) }) { return nil }
+            if let e = net[t.key], e.suppressed || now - e.checked < 30 * 60 { return nil }
+            return (c, t)
         }
-        guard !toConfirm.isEmpty, passiveCount < maxPassive else { return }
+        guard !fresh.isEmpty else { return }
+
+        // 這條線自己都不穩的時候,什麼都會「SYN 沒人回」。先確認直連的對照組是通的,
+        // 不然一次 Wi-Fi 不穩就會把當下連的每個網站都判成被擋。
+        guard probeLocal(BypassTarget(host: "www.cloudflare.com", port: 443), iface: id.interface) else { return }
+
+        // SYN 沒人回或被拒的,自己再試一次:可能只是對方剛好掛了一下。
+        // 握手階段被 reset 的試了也沒用 —— 我們只有 IP、沒有名稱,而擋的是名稱。
+        let toConfirm = zip(fresh, parallel(fresh) { c, _ in
+            c.reason != .reset && probeLocal(BypassTarget(host: c.ip, port: c.port), iface: id.interface)
+        }).filter { !$0.1 }.map(\.0)
+        guard !toConfirm.isEmpty else { return }
 
         // 被動學到的只有 IP,不知道原本的名稱,所以跳板那邊量的是「不帶 SNI 的 TLS / TCP 連得上」——
         // 只是確認跳板到得了它,被擋的證據已經在 tcpdump 那邊收齊了。
@@ -484,10 +568,16 @@ enum Bypass {
             e.relay = true
             e.direct = false
             e.off = BypassRoute.relay.rawValue
+            e.detector = detectorVersion
             e.checked = now
             net[t.key] = e
             learned += 1
-            Log.write("被動偵測:\(t.key) \(c.reason == .reset ? "握手階段一再被 reset" : "SYN 一再沒有回應"),"
+            let what = switch c.reason {
+            case .reset: "握手階段一再被 reset"
+            case .timeout: "SYN 一再沒有回應"
+            case .refused: "連線一再被拒絕"
+            }
+            Log.write("被動偵測:\(t.key) \(what),"
                       + "跳板連得上 → 改走跳板")
         }
         guard learned > 0 else { return }
@@ -515,25 +605,18 @@ enum Bypass {
             processCandidates(id)
             gate.unlock()
         }
-        if lastEvaluatedKey != id.key {
+        if lastEvaluatedKey.value != id.key {
             evaluate(reason: id.warp ? "WARP 連上" : "網路或 WARP 改變")
-        } else if lastActive.map({ Date().timeIntervalSince($0) > activeInterval }) ?? true {
+        } else if lastActive.value.map({ Date().timeIntervalSince($0) > activeInterval }) ?? true {
             evaluate(reason: "定期自檢")
         }
     }
 
     // MARK: - 給介面
 
-    static func summary() -> [[String: Any]] {
-        guard let id = RelayAuto.identity() else { return [] }
-        let net = load()[id.physicalKey] ?? [:]
-        return net.keys.sorted().compactMap { k in
-            guard let e = net[k] else { return nil }
-            var item: [String: Any] = ["target": k, "source": e.source,
-                                       "route": e.decision(warp: id.warp) ?? "unknown",
-                                       "addresses": e.addresses, "checked": Int(e.checked)]
-            if e.suppressed { item["suppressed"] = true }
-            return item
-        }
+    /// 目標 → 目前的決定(direct / warp / relay)。「路由與網域」視窗靠它說明每個目標走哪條路。
+    static func decisions() -> [String: String] {
+        guard let id = RelayAuto.identity() else { return [:] }
+        return (load()[id.physicalKey] ?? [:]).compactMapValues { $0.decision(warp: id.warp) }
     }
 }

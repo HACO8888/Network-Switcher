@@ -225,15 +225,9 @@ enum WireGuard {
             return "wireguard-go 沒有起來:\(started.out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))"
         }
 
-        // 私鑰只在這個檔案存在的一瞬間落地,而且是 root 600、在 root 700 的目錄裡。
-        let setconf = "\(runDir)/\(slug).setconf"
-        FileManager.default.createFile(atPath: setconf, contents: Data(cfg.wgText.utf8),
-                                       attributes: [.posixPermissions: 0o600])
-        let applied = run(wg, ["setconf", iface, setconf], timeout: 15)
-        try? FileManager.default.removeItem(atPath: setconf)
-        guard applied.status == 0 else {
+        if let problem = configure(slug, cfg, iface, wg) {
             teardown(slug)
-            return "wg setconf 失敗:\(applied.out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))"
+            return problem
         }
 
         for a in cfg.addresses {
@@ -251,6 +245,38 @@ enum WireGuard {
         setEnabled(slug, true)
         Log.write("WireGuard「\(cfg.name)」已連線 · \(iface)")
         return nil
+    }
+
+    /// 把金鑰與 peer 交給 wireguard-go。主機名端點也是在這一刻解析的,之後不會再解一次。
+    private static func configure(_ slug: String, _ cfg: WGConfig, _ iface: String, _ wg: String) -> String? {
+        // 私鑰只在這個檔案存在的一瞬間落地,而且是 root 600、在 root 700 的目錄裡。
+        let setconf = "\(runDir)/\(slug).setconf"
+        FileManager.default.createFile(atPath: setconf, contents: Data(cfg.wgText.utf8),
+                                       attributes: [.posixPermissions: 0o600])
+        let applied = run(wg, ["setconf", iface, setconf], timeout: 15)
+        try? FileManager.default.removeItem(atPath: setconf)
+        return applied.status == 0 ? nil
+            : "wg setconf 失敗:\(applied.out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))"
+    }
+
+    /// 端點是主機名、對方換了 IP:WireGuard 只在設定當下解析一次,之後會一直對著舊位址握手,
+    /// 介面看起來好好的卻永遠不通。握手停了才查,而且**位址真的不同**才重設。
+    private static func followEndpoint(_ slug: String, _ cfg: WGConfig, _ iface: String) {
+        guard let wg = wgPath, (handshakeAge(iface) ?? .max) > 180 else { return }
+        let names = cfg.endpoints.map(VPNEndpoints.stripPort).filter { Prefix($0) == nil }
+        guard !names.isEmpty else { return }
+        let current = run(wg, ["show", iface, "endpoints"], timeout: 5)
+        guard current.status == 0 else { return }
+        let inUse = Set(current.out.split(whereSeparator: \.isNewline)
+            .compactMap { $0.split(separator: "\t").last.map { VPNEndpoints.stripPort(String($0)) } })
+        for name in names {
+            let fresh = VPNEndpoints.resolve(name)
+            // 解不出來就不動 —— 多半是 DNS 還沒好,不是對方搬家。
+            guard !fresh.isEmpty, inUse.isDisjoint(with: fresh) else { continue }
+            Log.write("WireGuard「\(cfg.name)」:端點 \(name) 換到 \(fresh.joined(separator: " ")),重新設定")
+            if let problem = configure(slug, cfg, iface, wg) { Log.write("!! WireGuard「\(cfg.name)」:\(problem)") }
+            return
+        }
     }
 
     static func down(_ slug: String) {
@@ -337,7 +363,7 @@ enum WireGuard {
                 continue
             }
 
-            // 同一段已經有別的介面宣告(實測:Tailscale 的 gw-mgmt-site1 跟 SITE1 MGMT
+            // 同一段已經有別的介面宣告(實測:Tailscale 的 gw-site1 跟 SITE1 MGMT
             // 都是 10.20.0.0/24)。挑活著的那條,用長一位的兩條前綴壓過去 ——
             // 不刪對方的路由,我們撤掉時它自然恢復。
             guard let (lo, hi) = p.halves else {
@@ -497,6 +523,9 @@ enum WireGuard {
     /// 它還活著 —— 那種就只重新對帳路由,不要砍掉重練(會斷線)。
     static func restore() {
         for slug in enabled().sorted() where valid(slug) {
+            gate.lock()
+            defer { gate.unlock() }
+            guard enabled().contains(slug) else { continue }
             if let problem = up(slug) {
                 Log.write("!! 啟動:WireGuard \(slug) 帶不起來 — \(problem)")
             }
@@ -506,6 +535,12 @@ enum WireGuard {
     /// 每分鐘:掉了的重開,活著的重新對帳路由(重疊時挑活著的那條)。
     static func supervise() {
         for slug in enabled().sorted() where valid(slug) {
+            // 一條一條拿鎖,而且拿到之後重看一次還要不要開。清單是迴圈開始時讀的,
+            // 前一條在 ping 或解析的幾秒內,使用者可能剛好關掉這一條 ——
+            // 不重看就會把它當成「掉了」又連回去,還順便把開關寫回開。
+            gate.lock()
+            defer { gate.unlock() }
+            guard enabled().contains(slug) else { continue }
             if let iface = interface(of: slug) {
                 guard case .success(let cfg)? = load(slug) else { continue }
                 // 上線時擋得住官方 App,上線之後擋不住:有人在 App 裡按了連線,同一把金鑰就兩邊搶。
@@ -517,6 +552,7 @@ enum WireGuard {
                 } else {
                     WarnOnce.clear("wg:clash:\(slug)")
                 }
+                followEndpoint(slug, cfg, iface)
                 reconcileRoutes(slug, cfg, iface)
             } else if let problem = up(slug) {
                 WarnOnce.fire("wg:supervise:\(slug)", "!! WireGuard \(slug) 掉了,重開失敗 — \(problem)")

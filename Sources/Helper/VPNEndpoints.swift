@@ -77,7 +77,7 @@ enum VPNEndpoints {
     static func discover() -> [VPNEndpoint]? {
         let list = run("/usr/sbin/scutil", ["--nc", "list"], timeout: 10)
         guard list.status == 0 else {
-            Log.write("scutil --nc list 失敗:\(list.out.prefix(200))")
+            WarnOnce.fire("vpn:list", "scutil --nc list 失敗(status=\(list.status))", every: 60)
             return nil
         }
         var out: [VPNEndpoint] = []

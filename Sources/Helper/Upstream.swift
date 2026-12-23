@@ -59,10 +59,7 @@ enum Upstream {
 
     @discardableResult
     static func save(_ s: Settings) -> String? {
-        guard s.dohIP.isEmpty || isIPv4(s.dohIP) else { return "DoH 主機的 IP 格式不正確" }
-        guard s.relayHost.isEmpty || s.relayHost.contains("@") else {
-            return "跳板主機要寫成 使用者@位址,例如 root@1.2.3.4"
-        }
+        if let problem = validate(s) { return problem }
 
         try? FileManager.default.createDirectory(
             atPath: DNSMode.stateDir, withIntermediateDirectories: true)
@@ -93,8 +90,34 @@ enum Upstream {
         return pinHosts(host: s.dohHost, ip: s.dohIP)
     }
 
-    private static func isIPv4(_ s: String) -> Bool {
-        s.range(of: #"^\d{1,3}(\.\d{1,3}){3}$"#, options: .regularExpression) != nil
+    /// 這些值會變成 root 執行的 ssh 的參數、以及 /etc/hosts 的內容 —— 格式必須嚴格。
+    ///
+    /// 原本跳板主機只檢查「有沒有 @」。`-oProxyCommand=<指令>@x` 有 @,而 ssh 會把它當成
+    /// 選項執行;金鑰路徑則是直接接在 `-i` 後面,帶空白就能再塞一個 `-o`。socket 對
+    /// admin 群組開放、不問密碼,所以那等於「任何以你身分執行的程式都能拿到 root」。
+    static func validate(_ s: Settings) -> String? {
+        for value in [s.relayHost, s.relayKey, s.dohURL, s.dohHost, s.dohIP]
+        where value.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
+            return "設定值不能含換行或控制字元"
+        }
+        func matches(_ v: String, _ pattern: String) -> Bool {
+            v.range(of: pattern, options: .regularExpression) != nil
+        }
+        let host = #"[A-Za-z0-9]([A-Za-z0-9.\-]*[A-Za-z0-9])?"#
+        guard s.relayHost.isEmpty || matches(s.relayHost, "^[A-Za-z0-9_][A-Za-z0-9_.\\-]*@\(host)$") else {
+            return "跳板主機要寫成 使用者@位址,例如 root@1.2.3.4"
+        }
+        guard s.relayKey.isEmpty || matches(s.relayKey, #"^/[^\s"'\\`$]+$"#) else {
+            return "金鑰要寫完整路徑(以 / 開頭),不能含空白或引號"
+        }
+        guard s.dohURL.isEmpty || matches(s.dohURL, #"^https://[^\s"'<>]+$"#) else {
+            return "DoH 端點要以 https:// 開頭"
+        }
+        guard s.dohHost.isEmpty || matches(s.dohHost, "^\(host)$") else { return "DoH 主機名稱格式不正確" }
+        guard s.dohIP.isEmpty || Prefix(s.dohIP).map({ !$0.isV6 && $0.length == 32 }) == true else {
+            return "DoH 主機的 IP 格式不正確"
+        }
+        return nil
     }
 
     // MARK: - /etc/hosts
@@ -106,30 +129,13 @@ enum Upstream {
     @discardableResult
     static func pinHosts(host: String, ip: String) -> String? {
         let path = "/etc/hosts"
-        guard var text = try? String(contentsOfFile: path, encoding: .utf8) else {
+        guard let original = try? String(contentsOfFile: path, encoding: .utf8) else {
             return "讀不到 /etc/hosts"
         }
-
-        for (b, e) in legacyMarkers + [(begin, end)] {
-            while let r = text.range(of: b) {
-                let tail = text[r.upperBound...].range(of: e).map {
-                    String(text[$0.upperBound...])
-                } ?? ""
-                text = String(text[..<r.lowerBound]).trimmingCharacters(in: .newlines)
-                    + "\n" + tail.trimmingCharacters(in: .newlines) + "\n"
-            }
-        }
-
-        if !host.isEmpty, !ip.isEmpty {
-            text = text.trimmingCharacters(in: .newlines) + "\n\n" + """
-                \(begin)
-                # 轉發器啟動時系統 DNS 已指向它自己,解析上游主機名會死鎖。
-                # 這一行把上游 IP 釘死,打斷這個循環。
-                \(ip)  \(host)
-                \(end)
-
-                """
-        }
+        let text = pinned(original, host: host, ip: ip)
+        // 內容沒變就別寫。每次 helper 啟動都會走到這裡,而原子寫入會換掉 inode ——
+        // 沒有理由為了「一模一樣的內容」去動一個系統檔。
+        guard text != original else { return nil }
 
         do {
             try text.write(toFile: path, atomically: true, encoding: .utf8)
@@ -143,6 +149,31 @@ enum Upstream {
             ofItemAtPath: path)
         Log.write("已更新 /etc/hosts 釘選:\(host.isEmpty ? "(移除)" : "\(ip) \(host)")")
         return nil
+    }
+
+    /// 把 `text` 裡我們的區塊換成新的,其餘原封不動。純函式,測試釘得住。
+    static func pinned(_ original: String, host: String, ip: String) -> String {
+        var text = original
+        for (b, e) in legacyMarkers + [(begin, end)] {
+            while let r = text.range(of: b) {
+                // 結尾標記不見了(有人手改過)就只拿掉開頭那一行。
+                // 原本是當成「後面全都是我們的」整段刪掉 —— 會連使用者自己的 hosts 一起刪。
+                let after = text[r.upperBound...].range(of: e)?.upperBound
+                    ?? text[r.upperBound...].firstIndex(of: "\n") ?? text.endIndex
+                text = String(text[..<r.lowerBound]).trimmingCharacters(in: .newlines)
+                    + "\n" + String(text[after...]).trimmingCharacters(in: .newlines) + "\n"
+            }
+        }
+        // 端點直接寫 IP(例如 https://1.1.1.1/dns-query)就沒有名稱要解析,不必釘。
+        guard !host.isEmpty, !ip.isEmpty, Prefix(host) == nil else { return text }
+        return text.trimmingCharacters(in: .newlines) + "\n\n" + """
+            \(begin)
+            # 轉發器啟動時系統 DNS 已指向它自己,解析上游主機名會死鎖。
+            # 這一行把上游 IP 釘死,打斷這個循環。
+            \(ip)  \(host)
+            \(end)
+
+            """
     }
 
     /// 開機時對一次。使用者可能在別的地方改了 /etc/hosts,或升級後區塊還是舊名稱。

@@ -9,7 +9,7 @@
 // 使用者或 WARP 預設放進去的東西(RFC1918、100.64/10)一概不碰、也不記帳 ——
 // 記了就會在哪天「不再需要」時被誤刪。
 //
-// 兩條硬規則,理由都寫在 README「跟 Cloudflare WARP 共存」:
+// 兩條硬規則,理由都寫在 docs/internals.md「跟 Cloudflare WARP 共存」:
 //   1. 跟跳板路由重疊的網段不加。WARP 的排除是用路由切割實作的,
 //      會把 sshuttle 的 pf 重導蓋掉 —— IPv4 控制平面就是這樣壞過。
 //   2. WARP 自己的解析器不加。導走它的 DNS,WARP 會永遠卡在 Connectivity check failed。
@@ -123,6 +123,7 @@ enum WARP {
         stateLock.lock()
         stateReadAt = nil
         stateLock.unlock()
+        stateDisplay.invalidate()
     }
 
     static func connectedForIdentity() -> Bool {
@@ -146,6 +147,39 @@ enum WARP {
         if let fresh { lastKnownConnected = fresh }
         stateReadAt = Date()
         return lastKnownConnected
+    }
+
+    /// 給選單顯示:absent / on / off。
+    static func displayState() -> String { stateDisplay.get() }
+    private static let stateDisplay = Cached(ttl: 10) { () -> String in
+        guard FileManager.default.isExecutableFile(atPath: cli) else { return "absent" }
+        return connectedForIdentity() ? "on" : "off"
+    }
+
+    /// 使用者最後一次是在選單上把 WARP 關掉的。調和排除清單可能要一兩分鐘,改完會把 WARP
+    /// 連回來 —— 這段時間使用者關掉它的話,那句 connect 就是在跟使用者作對。
+    private static let userTurnedOff = Locked(false)
+
+    /// 使用者在選單上開關 WARP。
+    static func setConnected(_ on: Bool) -> [String: Any] {
+        guard FileManager.default.isExecutableFile(atPath: cli) else {
+            return ["ok": false, "error": "沒有安裝 Cloudflare WARP"]
+        }
+        userTurnedOff.value = !on
+        return Activity.during(on ? "正在連上 WARP" : "正在中斷 WARP") {
+            let r = run(cli, ["--accept-tos", on ? "connect" : "disconnect"], timeout: 20)
+            guard r.status == 0 else {
+                return ["ok": false, "error": "WARP:\(r.out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))"]
+            }
+            // 指令回來只代表「收到了」。等它真的換狀態再回,開關才不會自己彈回去。
+            for _ in 0..<20 {
+                invalidateState()
+                if connectedForIdentity() == on { break }
+                usleep(500_000)
+            }
+            Log.write(on ? "WARP 由使用者連上" : "WARP 由使用者中斷")
+            return ["ok": true, "warp": connectedForIdentity() ? "on" : "off"]
+        }
     }
 
     // MARK: - 期望集合
@@ -341,7 +375,7 @@ enum WARP {
         }
         WarnOnce.clear("unreadable:registration")
         guard account == "Free" else {
-            WarnOnce.fire("team", "WARP 帳號是 \(account),本機 warp-cli 改不動排除清單;請照 README 在 Zero Trust 後台設")
+            WarnOnce.fire("team", "WARP 帳號是 \(account),本機 warp-cli 改不動排除清單;請照 docs/internals.md 在 Zero Trust 後台設")
             return
         }
         let settings = run(cli, ["--accept-tos", "settings"], timeout: 15)
@@ -427,6 +461,8 @@ enum WARP {
         let connected = parseConnected(run(cli, ["--accept-tos", "status"], timeout: 15).out)
         if connected == nil { Log.write("\(reason):讀不到 WARP 連線狀態,改完設定不會自動重連") }
         let wasConnected = connected ?? false
+        // 現在連著,代表之前那次「關掉」已經過去了(可能從官方 App 又打開)。
+        if wasConnected { userTurnedOff.value = false }
 
         // 逐項記成功或失敗。整輪一個 bool 是不夠的 —— 見 ledgerAfterApply 的註解:
         // 一條永遠失敗的項目會把整份帳凍結。
@@ -492,7 +528,7 @@ enum WARP {
         // 全部都失敗就不要重連。connect 對已連線的 WARP 無害,但「無害」的前提是
         // 偶爾才做 —— 一條永遠被拒絕的項目會讓這裡變成每分鐘重連一次,
         // 而 WARP 每次重連都會短暫斷流。沒有任何設定真的改到,就沒有東西需要復原。
-        if wasConnected, anySucceeded {
+        if wasConnected, anySucceeded, !userTurnedOff.value {
             let r = run(cli, ["--accept-tos", "connect"], timeout: 20)
             Log.write(r.status == 0 ? "WARP 設定改過,已重新連線" : "WARP 重新連線失敗 — \(r.out.prefix(120))")
         }

@@ -80,15 +80,20 @@ enum BypassPolicy {
 // MARK: - 被動偵測
 
 struct TCPEvent: Equatable {
-    enum Kind: Equatable { case synOut, synAckIn, rstIn }
+    /// closeOut:我們自己先送了 FIN 或 RST。
+    enum Kind: Equatable { case synOut, synAckIn, rstIn, closeOut }
     let kind: Kind
     let remote: String
     let port: Int
     let at: TimeInterval
+    /// 本機埠。同一個目的地同時有好幾條連線,沒有它就分不出 RST 是哪一條的。
+    var localPort = 0
+    /// TCP 序號(tcpdump 要帶 `-S`,否則印的是相對值)。
+    var seq: UInt32?
 }
 
 enum TCPDumpLine {
-    /// `tcpdump -l -n -tt` 的一行:
+    /// `tcpdump -l -n -tt -S` 的一行:
     ///
     ///     1765800000.123456 IP 192.168.20.101.54321 > 192.0.2.7.443: Flags [S], seq 1, ...
     ///
@@ -104,14 +109,23 @@ enum TCPDumpLine {
         let rest = line[flagsStart.upperBound...]
         guard let close = rest.firstIndex(of: "]") else { return nil }
         let flags = rest[..<close]
+        let seq = rest.range(of: "seq ").flatMap { UInt32(rest[$0.upperBound...].prefix { $0.isNumber }) }
 
         if src.ip == local {
+            let kind: TCPEvent.Kind
             // 只認純 SYN(連線的第一個封包),不認 SYN-ACK(那是我們當伺服器)。
-            return flags == "S" ? TCPEvent(kind: .synOut, remote: dst.ip, port: dst.port, at: at) : nil
+            if flags == "S" { kind = .synOut }
+            else if flags.contains("F") || flags.contains("R") { kind = .closeOut }
+            else { return nil }
+            return TCPEvent(kind: kind, remote: dst.ip, port: dst.port, at: at, localPort: src.port, seq: seq)
         }
         if dst.ip == local {
-            if flags == "S." { return TCPEvent(kind: .synAckIn, remote: src.ip, port: src.port, at: at) }
-            if flags.hasPrefix("R") { return TCPEvent(kind: .rstIn, remote: src.ip, port: src.port, at: at) }
+            if flags == "S." {
+                return TCPEvent(kind: .synAckIn, remote: src.ip, port: src.port, at: at, localPort: dst.port, seq: seq)
+            }
+            if flags.hasPrefix("R") {
+                return TCPEvent(kind: .rstIn, remote: src.ip, port: src.port, at: at, localPort: dst.port, seq: seq)
+            }
         }
         return nil
     }
@@ -126,64 +140,91 @@ enum TCPDumpLine {
 
 /// 被動偵測的候選:訊號只是**嫌疑**,真的改路由前執行層還要量一次。
 struct PassiveCandidate: Hashable {
-    enum Reason: String { case reset, timeout }
+    /// refused:SYN 直接被 RST(連握手都沒有)。
+    enum Reason: String { case reset, timeout, refused }
     let ip: String
     let port: Int
     let reason: Reason
 }
 
-/// 從 SYN / SYN-ACK / RST 的序列認出兩種被擋的樣子:
+/// 從 SYN / SYN-ACK / RST 的序列認出三種被擋的樣子:
 ///
-/// - **握手階段被 reset**:送出 SYN 之後幾秒內就收到 RST。SNI 過濾的典型樣子是
-///   TCP 握完、ClientHello 一送出去就被 reset(2026-07 校網與家用線路對 Tailscale 都是這樣)。
-///   一般的連線關閉也會有 RST,但那發生在連線用了一陣子之後 —— 時間窗把它們濾掉。
-/// - **SYN 沒人回**:同一個目的地連送三次 SYN 都沒等到 SYN-ACK(IP 黑名單直接丟包的樣子)。
+/// - **握手階段被 reset**:TCP 握完、ClientHello 一送出去就被 reset(SNI 過濾,
+///   2026-07 校網與家用線路對 Tailscale 都是這樣)。
+/// - **SYN 沒人回**:同一條連線的 SYN 重送三次都沒等到 SYN-ACK(IP 黑名單直接丟包)。
+/// - **SYN 被直接拒絕**。
+///
+/// 「握手階段」靠**序號**認,不靠時間。原本是「送出 SYN 之後三秒內收到同一個目的地的 RST」,
+/// 而且不分連線 —— 於是伺服器收掉一條閒置的**舊**連線時送的 RST,只要剛好落在一條**新**連線
+/// 開始之後,就被當成新連線被擋。瀏覽器對同一個 CDN 隨時開開關關,三次很快就湊滿:
+/// 2026-12-23 的 log 裡 Apple、Google、Microsoft、Cloudflare 共六十幾個位址全是這樣學到的,
+/// 一般上網流量就這樣繞進 SSH 隧道。
+///
+/// 現在要同時成立:同一條連線(含本機埠)、我們沒有先關、而且對方**一個位元組都還沒送** ——
+/// RST 的序號正好是 SYN-ACK 的下一個。正常用過的連線,序號一定已經往前走了。
 ///
 /// 同一個目的地要累積到門檻才算數,單次失敗不算 —— 對方伺服器偶爾掛掉不該變成改路由。
 struct PassiveTracker {
-    static let resetWindow: TimeInterval = 3      // SYN 之後多久內的 RST 算「握手階段」
-    static let resetThreshold = 3                 // 幾次才算數
+    static let resetThreshold = 3                 // 幾條連線才算數
     static let resetMemory: TimeInterval = 600    // 多久以前的 reset 不再累計
     static let synThreshold = 3
     static let synWindow: TimeInterval = 20
-    static let capacity = 4096                    // 表格上限,超過就整批丟掉舊的
+    static let handshakeWindow: TimeInterval = 30 // 握完手多久還沒收到資料就不再追蹤
+    static let capacity = 4096                    // 表格上限,超過先丟過期的
 
-    private var lastSyn: [String: TimeInterval] = [:]
-    private var pending: [String: (first: TimeInterval, count: Int)] = [:]
-    private var resets: [String: [TimeInterval]] = [:]
+    private struct Connection: Hashable { let ip: String; let port: Int; let localPort: Int }
+    private struct Progress { var at: TimeInterval; var syns: Int; var serverSeq: UInt32? }
+    private struct Remote: Hashable { let ip: String; let port: Int }
 
-    private static func key(_ ip: String, _ port: Int) -> String { "\(ip):\(port)" }
+    private var connections: [Connection: Progress] = [:]
+    private var resets: [Remote: [TimeInterval]] = [:]
 
     mutating func feed(_ e: TCPEvent) -> PassiveCandidate? {
-        let k = Self.key(e.remote, e.port)
+        let c = Connection(ip: e.remote, port: e.port, localPort: e.localPort)
+        prune(now: e.at)
         switch e.kind {
         case .synOut:
-            lastSyn[k] = e.at
-            if let p = pending[k], e.at - p.first < Self.synWindow {
-                pending[k] = (p.first, p.count + 1)
-                if p.count + 1 >= Self.synThreshold {
-                    pending[k] = nil
-                    return PassiveCandidate(ip: e.remote, port: e.port, reason: .timeout)
-                }
-            } else {
-                pending[k] = (e.at, 1)
+            guard var p = connections[c], p.serverSeq == nil, e.at - p.at < Self.synWindow else {
+                connections[c] = Progress(at: e.at, syns: 1)
+                return nil
             }
+            p.syns += 1
+            connections[c] = p
+            guard p.syns == Self.synThreshold else { return nil }
+            return PassiveCandidate(ip: e.remote, port: e.port, reason: .timeout)
         case .synAckIn:
-            pending[k] = nil
+            // 沒看到 SYN 的(剛開始監看)也不追 —— 不知道它走到哪裡了。
+            guard connections[c] != nil else { return nil }
+            connections[c]?.serverSeq = e.seq
+            connections[c]?.at = e.at
+            return nil
+        case .closeOut:
+            connections[c] = nil
+            return nil
         case .rstIn:
-            pending[k] = nil
-            guard let s = lastSyn[k], e.at - s >= 0, e.at - s < Self.resetWindow else { return nil }
-            var list = (resets[k] ?? []).filter { e.at - $0 < Self.resetMemory }
-            list.append(e.at)
-            if list.count >= Self.resetThreshold {
-                resets[k] = nil
-                return PassiveCandidate(ip: e.remote, port: e.port, reason: .reset)
+            // 一條連線只算一次:有些設備會連送好幾個 RST。
+            guard let p = connections.removeValue(forKey: c), e.at >= p.at else { return nil }
+            let reason: PassiveCandidate.Reason
+            if let isn = p.serverSeq {
+                guard e.at - p.at < Self.handshakeWindow, e.seq == isn &+ 1 else { return nil }
+                reason = .reset
+            } else {
+                reason = .refused
             }
-            resets[k] = list
+            let r = Remote(ip: e.remote, port: e.port)
+            var list = (resets[r] ?? []).filter { e.at - $0 < Self.resetMemory }
+            list.append(e.at)
+            resets[r] = list.count >= Self.resetThreshold ? nil : list
+            return list.count >= Self.resetThreshold
+                ? PassiveCandidate(ip: e.remote, port: e.port, reason: reason) : nil
         }
-        if lastSyn.count > Self.capacity { lastSyn.removeAll() }
-        if pending.count > Self.capacity { pending.removeAll() }
+    }
+
+    private mutating func prune(now: TimeInterval) {
+        if connections.count > Self.capacity {
+            connections = connections.filter { now - $0.value.at < Self.handshakeWindow }
+            if connections.count > Self.capacity { connections.removeAll() }
+        }
         if resets.count > Self.capacity { resets.removeAll() }
-        return nil
     }
 }

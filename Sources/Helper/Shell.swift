@@ -48,9 +48,55 @@ func run(_ path: String, _ args: [String], timeout: TimeInterval = 30,
     }
     DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: terminator)
 
-    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    let data = drain(pipe.fileHandleForReading.fileDescriptor, of: task)
     task.waitUntilExit()
     terminator.cancel()
     return (task.terminationStatus, String(data: data, encoding: .utf8) ?? "")
 }
 
+/// 讀到 EOF,或**行程已經結束**而管線安靜了半秒。
+///
+/// 不能只等 EOF:會自己 daemonize 的指令(sshuttle、wireguard-go)可能留下一個還握著
+/// 管線寫入端的子行程,EOF 於是永遠不來。而逾時砍的是主行程,它早就結束了 ——
+/// 所以 `readDataToEndOfFile()` 在那種情況下沒有任何東西救得了它,呼叫端就此卡死。
+private func drain(_ fd: Int32, of task: Process) -> Data {
+    var data = Data()
+    var buf = [UInt8](repeating: 0, count: 16384)
+    var quietSince: Date?
+    while true {
+        var p = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        let ready = poll(&p, 1, 100)
+        if ready > 0 {
+            let n = read(fd, &buf, buf.count)
+            if n > 0 {
+                data.append(contentsOf: buf[0..<n])
+                quietSince = nil
+                continue
+            }
+            if n < 0, errno == EINTR { continue }
+            return data
+        }
+        if ready < 0, errno != EINTR { return data }
+        guard !task.isRunning else { continue }
+        if let since = quietSince {
+            if Date().timeIntervalSince(since) > 0.5 { return data }
+        } else {
+            quietSince = Date()
+        }
+    }
+}
+
+/// 往「對方已經掛斷」的 socket 寫東西時,拿到 EPIPE 就好,不要整支 daemon 陪葬。
+///
+/// 預設動作是 SIGPIPE → 結束行程。2026-12-23 查到 helper 八天重啟 54 次就是這個:
+/// App 等到逾時先掛斷,helper 忙完回寫,當場死亡 —— log 裡只有一行又一行的「helper 啟動」,
+/// 沒有任何死因(死因只在 `launchctl print` 的 last terminating signal 裡)。
+///
+/// 兩個看起來更簡單、其實不行的寫法:
+/// - 在 accept 到的 socket 上設 `SO_NOSIGPIPE`:對方**已經**掛斷時 setsockopt 自己就回 EINVAL,
+///   保護裝不上去,而那正是需要它的時候。實測照死。
+/// - `signal(SIGPIPE, SIG_IGN)`:「忽略」會被 exec 出去的子行程繼承,`a | b` 這類指令
+///   的左邊就停不下來。空的 handler 則會在 exec 時還原成預設。
+func surviveHangups() {
+    signal(SIGPIPE) { _ in }
+}

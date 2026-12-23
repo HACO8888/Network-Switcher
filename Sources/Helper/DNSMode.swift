@@ -37,7 +37,7 @@ enum DNSMode {
     /// 才不會去動使用者自己在系統設定裡填的 DNS。
     static let ownedServers = Set(modes.flatMap(\.servers))
 
-    /// 已經移除的模式留下的位址(校內解析器 192.0.13.x、挖地道 127.0.0.1)。
+    /// 已經移除的模式留下的位址(挖地道 127.0.0.1)。
     ///
     /// 只用在清理,**不能**併進 modeID 的比對 —— 併進去的話,一台停在
     /// 127.0.0.1 的機器會被認成某個已經不存在的模式,而不是 custom。
@@ -45,7 +45,7 @@ enum DNSMode {
     /// 不列的話後果更糟:那些位址不再屬於 ownedServers,clearStaleSettings
     /// 會把它們當成「使用者自己填的 DNS」而永遠不動 —— 於是某個服務被釘死在
     /// 一個轉發器上,而那個轉發器的 daemon 已經跟著這次移除被刪掉了。
-    static let legacyServers: Set<String> = ["127.0.0.1", "192.0.2.1", "192.0.2.2"]
+    static let legacyServers: Set<String> = ["127.0.0.1"]
 
     // MARK: - 記住使用者選的模式
 
@@ -81,7 +81,11 @@ enum DNSMode {
     /// 舊版直接把那串字當成 DNS 伺服器清單 —— 於是 modeID 判成 "custom",
     /// 自檢認定「模式跑掉了」,就自作主張把 DNS 重寫一遍。
     /// 使用者看到的那句 "Bad file descriptor" 只是表面,真正危險的是它會動你的網路設定。
+    ///
+    /// 先直接讀 SystemConfiguration:自檢每分鐘要對每個網路服務問一次,全部走
+    /// `networksetup` 的話一分鐘就是十幾個子行程。讀不到才退回去問它。
     static func servers(of service: String) -> [String]? {
+        if let direct = serversFromPreferences(service) { return direct }
         let result = run("/usr/sbin/networksetup", ["-getdnsservers", service])
 
         // 「沒設 DNS」先用這句話認出來,不看 exit code。
@@ -101,11 +105,26 @@ enum DNSMode {
             .filter { !$0.isEmpty }
     }
 
+    /// nil = 找不到這個服務或讀不到設定;有這個服務、但沒設 DNS 才是空陣列。
+    private static func serversFromPreferences(_ service: String) -> [String]? {
+        guard let prefs = SCPreferencesCreate(nil, "tw.haco.networkswitcher" as CFString, nil),
+              let set = SCNetworkSetCopyCurrent(prefs),
+              let services = SCNetworkSetCopyServices(set) as? [SCNetworkService],
+              let hit = services.first(where: { SCNetworkServiceGetName($0) as String? == service }),
+              let dns = SCNetworkServiceCopyProtocol(hit, kSCNetworkProtocolTypeDNS)
+        else { return nil }
+        guard let config = SCNetworkProtocolGetConfiguration(dns) as? [String: Any] else { return [] }
+        return config[kSCPropNetDNSServerAddresses as String] as? [String] ?? []
+    }
+
     /// 同樣地,nil 是「不知道」而不是「不是任何已知模式」。
     static func modeID(of service: String) -> String? {
-        guard let now = servers(of: service).map(Set.init) else { return nil }
-        for mode in modes where Set(mode.servers) == now { return mode.id }
-        return "custom"
+        servers(of: service).map(modeID(servers:))
+    }
+
+    static func modeID(servers: [String]) -> String {
+        let now = Set(servers)
+        return modes.first { Set($0.servers) == now }?.id ?? "custom"
     }
 
     @discardableResult

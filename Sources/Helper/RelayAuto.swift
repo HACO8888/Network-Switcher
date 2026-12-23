@@ -124,18 +124,36 @@ enum RelayAuto {
         guard Relay.policy() != .off, Relay.runningPID != nil else { return }
         if let last = lastRepair, Date().timeIntervalSince(last) < repairCooldown { return }
         guard let id = identity(), !id.interface.isEmpty else { return }
+        // WARP 連著時 pf 重導本來就無效(見 BypassPolicy),重開幾次都不會好 ——
+        // 修了只是每十分鐘白斷一次。
+        guard !id.warp else { return }
 
         var args = ["-sS", "--max-time", "8", "-o", "/dev/null", "--interface", id.interface]
         args.append(probeURL)
-        guard run("/usr/bin/curl", args).status != 0 else { return }   // 導得好好的
+        // 連兩次不通才算壞。修復本身會砍斷所有經跳板的連線,一次八秒逾時不值得付這個代價 ——
+        // 先前 25 次修復裡有 12 次修完照樣不通,代表當時根本不是重導的問題。
+        for attempt in 0..<2 {
+            if run("/usr/bin/curl", args).status == 0 { return }   // 導得好好的
+            if attempt == 0 { Thread.sleep(forTimeInterval: 3) }
+        }
+        // 直連的對照組也不通就是整條線不穩,重建防火牆幫不上忙。
+        guard run("/usr/bin/curl", ["-sS", "--max-time", "8", "-o", "/dev/null", controlURL]).status == 0
+        else { return }
 
+        Relay.processGate.lock()
+        defer { Relay.processGate.unlock() }
+        // 量的這段時間別條執行緒可能已經收掉或重開了。
+        guard Relay.policy() != .off, Relay.runningPID != nil else { return }
+        let mode = Relay.mode()
         lastRepair = Date()
         Log.write("跳板在跑但重導失效(綁 \(id.interface) 探測不通),重建 pf 並重開")
         let reload = run("/sbin/pfctl", ["-f", "/etc/pf.conf"], timeout: 20)
         if reload.status != 0 {
             Log.write("!! pfctl -f 失敗:\(reload.out.prefix(160))")
         }
-        Relay.start(.smart)
+        // 重開成**原本的**模式。原本寫死 .smart,於是選「全部」的人修復一次之後
+        // 就安靜地變成只有路由表上的走跳板,其餘流量全部外露。
+        Relay.restart(mode)
 
         // 修完再量一次並記錄結果 —— 自動重建防火牆卻不留痕跡,
         // 之後沒有人查得出「當時到底發生什麼」。
@@ -148,32 +166,48 @@ enum RelayAuto {
     /// 沒有這個的話,面板只能顯示「跳板:智慧」——使用者看不出那是自己選的
     /// 還是自動判斷的結果,更看不出判斷的依據。
     static func currentVerdict() -> String {
-        guard let id = identity(), let pin = pins()[id.key] else { return "unknown" }
+        guard let id = identity(), let pin = pin(for: id) else { return "unknown" }
         guard Date().timeIntervalSince(pin.checked) < pinLifetime else { return "stale" }
         return pin.blocked ? "blocked" : "open"
     }
 
-    /// 給選單顯示用的短標籤。有快取 —— 這條在每十秒一次的 status 路徑上,
-    /// 而 status 是單執行緒序列處理的,能少跑一個子行程就少跑一個。
-    private nonisolated(unsafe) static var labelCache: (value: String, at: Date)?
-
-    static func currentNetworkLabel() -> String {
-        if let cached = labelCache, Date().timeIntervalSince(cached.at) < 30 {
-            return cached.value
-        }
-        let fresh = identity()?.gateway ?? ""
-        labelCache = (fresh, Date())
-        return fresh
+    /// 給選單的狀態用。識別要跑 route、arp、warp-cli,所以有快取;要動手的判斷一律讀現況。
+    private static let display = Cached(ttl: 10) { () -> (gateway: String, verdict: String) in
+        (identity()?.gateway ?? "", currentVerdict())
     }
+
+    static func currentNetworkLabel() -> String { display.get().gateway }
+    static func displayVerdict() -> String { display.get().verdict }
+    static func invalidateDisplay() { display.invalidate() }
 
     // MARK: - 網路清單
     //
     // 一行一筆:<識別>\t<最後判定時間>\t<blocked|open>
 
-    private struct Pin {
+    struct Pin: Equatable {
         let key: String
         let checked: Date
         let blocked: Bool
+    }
+
+    private static func pin(for id: Identity) -> Pin? {
+        let all = pins()
+        return all[id.key] ?? borrowed(for: id, from: Array(all.values), now: Date())
+    }
+
+    /// 沒見過這個閘道位址,但見過**同一台閘道設備**(同一個 MAC)在別的網段擋人:先照著開。
+    ///
+    /// 校網每棟樓、每個 VLAN 的閘道位址都不同(10.1.0.250、10.2.0.250……),MAC 卻是
+    /// 同一台防火牆。只認完整識別的話,每換一間教室就要從頭偵測,Tailscale 先斷二十秒。
+    ///
+    /// **只借「會擋」,不借「沒擋」**:防火牆的虛擬 MAC 有可能在別的單位撞號,
+    /// 借錯「會擋」只是多繞一段路,借錯「沒擋」是整個連不上。
+    static func borrowed(for id: Identity, from pins: [Pin], now: Date) -> Pin? {
+        guard !id.mac.isEmpty else { return nil }
+        let suffix = "|\(id.mac)" + (id.warp ? "|warp" : "")
+        return pins.filter {
+            $0.blocked && $0.key.hasSuffix(suffix) && now.timeIntervalSince($0.checked) < pinLifetime
+        }.max { $0.checked < $1.checked }
     }
 
     private static func pins() -> [String: Pin] {
@@ -213,20 +247,28 @@ enum RelayAuto {
     /// 而 tailscaled 走的那條路其實還是死的。實測就是這樣:WARP 一上線,
     /// 自動判斷關掉跳板,Tailscale 隨即從 Running 掉成 Stopped。
     private static func blocked(via interface: String) -> Bool? {
+        Activity.during("正在偵測這個網路") { measure(via: interface) }
+    }
+
+    private static func measure(via interface: String) -> Bool? {
         // 對照組問的是「這台有沒有網路」,所以走預設路由 —— 經 WARP 或直連都算數。
         // 這條也綁實體介面的話會誤判:WARP 連線時它會擋掉實體介面上
         // 不在排除清單裡的流量,對照組於是必定失敗,自動判斷永遠停在「沒有網路」。
         let control = run("/usr/bin/curl",
                           ["-sS", "--max-time", "8", "-o", "/dev/null", controlURL])
         guard control.status == 0 else {
-            Log.write("自動跳板:對照組連不上,判定為沒有網路,不動作")
+            WarnOnce.fire("auto:offline", "自動跳板:對照組連不上,判定為沒有網路,不動作", every: 30)
             return nil
         }
+        WarnOnce.clear("auto:offline")
 
         // 探測問的是「tailscaled 那條路被擋了嗎」,所以綁實體介面。
         var probeArgs = ["-sS", "--max-time", "8", "-o", "/dev/null"]
         if !interface.isEmpty { probeArgs += ["--interface", interface] }
-        let controlplaneOK = run("/usr/bin/curl", probeArgs + [probeURL]).status == 0
+        let controlplane = run("/usr/bin/curl", probeArgs + [probeURL]).status
+        // 45 = 綁不上那個介面(網路線剛拔掉)。那是沒量到,不是被擋。
+        guard controlplane != 45 else { return nil }
+        let controlplaneOK = controlplane == 0
 
         // 控制平面已經不通就不必再量 DERP —— 結論不會變,只會多等十幾秒。
         // 通了才問第二個問題;任一個 DERP 節點回應就停,不必兩個都跑。
@@ -256,15 +298,20 @@ enum RelayAuto {
     /// 那量到的是跳板活著,不是網路沒擋)。每分鐘停一次跳板去測,
     /// 等於每分鐘把所有經跳板的連線砍斷一次。
     static func evaluate(reason: String, forceProbe: Bool = false) {
+        // 跟 start()/stop() 共用同一把可重入鎖,整條判斷路徑對其他執行緒是原子的。
+        //
+        // 政策與網路識別都要在拿到鎖**之後**讀。別人偵測時可能佔著鎖三十秒,這段時間使用者
+        // 按了「關閉」的話,拿著舊政策繼續走就會把剛關掉的跳板又打開。
+        Relay.processGate.lock()
+        defer { Relay.processGate.unlock() }
         guard Relay.policy() == .auto else { return }
         guard let id = identity() else { return }
 
-        // 跟 start()/stop() 共用同一把可重入鎖,整條判斷路徑對其他執行緒是原子的。
-        Relay.processGate.lock()
-        defer { Relay.processGate.unlock() }
-
+        // 「自動」只會用智慧模式。從「全部」切過來時行程還在跑 all,只看行程在不在的話
+        // 會以為已經符合,於是選了自動、流量卻一直全部走跳板。
+        let current: RelayMode = Relay.runningPID == nil ? .off : Relay.mode()
         let changed = id.key != lastIdentity
-        let pin = pins()[id.key]
+        let pin = pin(for: id)
 
         // 釘選只在識別夠強的時候才算數。沒有 MAC 的話 key 只剩閘道位址,
         // 而 192.168.1.1 在你家跟在咖啡廳是同一個字串 —— 拿別的網路的判斷
@@ -276,7 +323,7 @@ enum RelayAuto {
         // 網路沒換、判斷還新,而且現況已經符合判斷 → 什麼都不用做。
         if !forceProbe, !changed, fresh, let pin {
             let want: RelayMode = (pin.blocked || Bypass.needsRelay()) ? .smart : .off
-            if (Relay.runningPID != nil) == (want != .off) { return }
+            if current == want { return }
         }
 
         // 記在這裡而不是最後:中途 return 的路徑也要更新,
@@ -290,19 +337,21 @@ enum RelayAuto {
             return
         }
 
-        // 偵測要在跳板關閉時做。
-        let wasRunning = Relay.runningPID != nil
-        if wasRunning { Relay.stop() }
-
-        guard let isBlocked = blocked(via: id.interface) else {
-            // 判斷不出來就恢復原狀,不要因為量不到而把跳板關掉。
-            if wasRunning { Relay.start(.smart) }
-            return
-        }
+        // 偵測要在「不經跳板」的狀態下做;量完一定恢復原狀(見 Relay.whileSuspended)。
+        // 判斷不出來就到此為止,不要因為量不到而把跳板關掉。
+        guard let isBlocked = Relay.whileSuspended({ blocked(via: id.interface) }) else { return }
+        // 量的途中換了網路:對照組走的是新的、探測綁的是舊的,結論不屬於任何一個網路。
+        // 記下去的話要錯二十四小時。網路變更會自己再觸發一輪。
+        // 不比 MAC:剛連上時 arp 表常是空的,量完才填好,那不是換了網路。
+        guard let after = identity(), after.gateway == id.gateway, after.interface == id.interface,
+              after.warp == id.warp else { return }
 
         remember(id.key, blocked: isBlocked)
+        invalidateDisplay()
         apply(blocked: isBlocked, id: id, reason: "\(reason)(偵測)")
     }
+
+    private static var runningSmart: Bool { Relay.runningPID != nil && Relay.mode() == .smart }
 
     private static func apply(blocked: Bool, id: Identity, reason: String) {
         guard blocked else {
@@ -310,8 +359,8 @@ enum RelayAuto {
             // 少了這條,每分鐘的自檢會把逐目標判斷開起來的跳板關掉,下一輪 Bypass 再開回來,
             // 每分鐘砍斷一次所有經跳板的連線。
             if Bypass.needsRelay() {
-                if Relay.runningPID == nil, let problem = Relay.start(.smart) {
-                    Log.write("!! 自動跳板:\(reason) 自動繞道需要跳板,但開不起來 — \(problem)")
+                if !runningSmart, let problem = Relay.start(.smart) {
+                    Relay.reportStartFailure("自動跳板:\(reason) 自動繞道需要跳板,但開不起來", problem)
                 }
                 return
             }
@@ -322,9 +371,9 @@ enum RelayAuto {
             return
         }
 
-        if Relay.runningPID == nil {
+        if !runningSmart {
             if let problem = Relay.start(.smart) {
-                Log.write("!! 自動跳板:\(reason) 判定被擋,但開不起來 — \(problem)")
+                Relay.reportStartFailure("自動跳板:\(reason) 判定被擋,但開不起來", problem)
                 return
             }
             Log.write("自動跳板:\(reason) 判定 \(id.key) 會擋 Tailscale,已開啟智慧模式")
@@ -332,11 +381,21 @@ enum RelayAuto {
 
         // 控制平面通了才拿得到 derp-map,所以補 DERP 一定在跳板起來之後。
         //
-        // 補完要重開 sshuttle:它只在啟動時讀一次路由清單、把 pf 規則寫好,
+        // 補完要叫 syncRoutes():sshuttle 只在啟動時讀一次路由清單,
         // 之後改檔案不會有任何效果。少了這一步的症狀最難認 —— 路由表上
         // 明明有 DERP,Tailscale 卻照樣 no-derp-connection。
         guard Relay.refreshDERPRoutes() > 0 else { return }
-        Relay.start(.smart)
-        Log.write("自動跳板:DERP 路由更新,已重開跳板套用")
+        Relay.syncRoutes()
+        Log.write("自動跳板:DERP 路由更新,已套用")
+    }
+
+    /// 使用者按「重新偵測」。立刻回應,結果由輪詢帶出來。
+    static func redetect() -> [String: Any] {
+        Log.write("使用者要求重新偵測")
+        DispatchQueue.global().async {
+            evaluate(reason: "手動重測", forceProbe: true)
+            Bypass.evaluate(reason: "手動重測", force: true)
+        }
+        return ["ok": true]
     }
 }

@@ -402,9 +402,15 @@ do {
         "a.example": E(host: "a.example", port: 443, source: "watch", off: "direct", on: "relay"),
         "gone.example": E(host: "gone.example", port: 443, source: "watch", off: "relay"),
         "192.0.2.7": E(host: "192.0.2.7", port: 443, source: "passive", off: nil, on: "relay"),
-        "192.0.2.8": E(host: "192.0.2.8", port: 443, source: "passive", off: "relay", on: "relay"),
+        "192.0.2.8": E(host: "192.0.2.8", port: 443, source: "passive", off: "relay", on: "relay", checked: 1000, detector: 2),
+        "192.0.2.9": E(host: "192.0.2.9", port: 443, source: "passive", off: "relay", checked: 1000),
+        "192.0.2.10": E(host: "192.0.2.10", port: 443, source: "passive", off: "relay", checked: 1000 - 90000, detector: 2),
+        "192.0.2.11": E(host: "192.0.2.11", port: 443, source: "passive", off: "relay", checked: 1000 - 90000, suppressedUntil: 5000, detector: 2),
     ]]
-    let out = Bypass.sanitize(state, watchKeys: ["a.example"])["net"] ?? [:]
+    let out = Bypass.sanitize(state, watchKeys: ["a.example"], now: 2000)["net"] ?? [:]
+    check("passive learned by the old detector is dropped", out["192.0.2.9"] == nil)
+    check("passive older than a day expires", out["192.0.2.10"] == nil)
+    check("user suppression outlives the expiry", out["192.0.2.11"] != nil)
     check("watch target removed from list is dropped", out["gone.example"] == nil)
     check("WARP-on relay decision voided", out["a.example"]?.on == nil && out["a.example"]?.off == "direct")
     check("passive learned only under WARP is dropped", out["192.0.2.7"] == nil)
@@ -419,47 +425,69 @@ do {
     let synack = "1765800000.130000 IP 192.0.2.7.443 > 192.168.20.101.54321: Flags [S.], seq 9, ack 2, length 0"
     let rst = "1765800000.200000 IP 192.0.2.7.443 > 192.168.20.101.54321: Flags [R.], seq 10, ack 2, length 0"
     let serverSyn = "1765800000.300000 IP 198.51.100.9.40000 > 192.168.20.101.22: Flags [S], seq 1, length 0"
-    check("outgoing SYN", TCPDumpLine.parse(syn, local: local) == TCPEvent(kind: .synOut, remote: "192.0.2.7", port: 443, at: 1765800000.1))
+    check("outgoing SYN", TCPDumpLine.parse(syn, local: local) == TCPEvent(kind: .synOut, remote: "192.0.2.7", port: 443, at: 1765800000.1, localPort: 54321, seq: 1))
     check("incoming SYN-ACK", TCPDumpLine.parse(synack, local: local)?.kind == .synAckIn)
-    check("incoming RST", TCPDumpLine.parse(rst, local: local) == TCPEvent(kind: .rstIn, remote: "192.0.2.7", port: 443, at: 1765800000.2))
+    check("incoming RST", TCPDumpLine.parse(rst, local: local) == TCPEvent(kind: .rstIn, remote: "192.0.2.7", port: 443, at: 1765800000.2, localPort: 54321, seq: 10))
     check("inbound SYN to us is not ours to judge", TCPDumpLine.parse(serverSyn, local: local) == nil)
     check("garbage", TCPDumpLine.parse("tcpdump: listening on en7", local: local) == nil)
     check("ipv6 skipped", TCPDumpLine.parse("1.0 IP6 ::1.1 > ::2.2: Flags [S], seq 1", local: local) == nil)
 }
 
+do {
+    let local = "192.168.20.101"
+    let fin = "1765800000.200000 IP 192.168.20.101.54321 > 192.0.2.7.443: Flags [F.], seq 77, ack 2, length 0"
+    check("our FIN is a close", TCPDumpLine.parse(fin, local: local)?.kind == .closeOut)
+}
+
 print("PassiveTracker")
 do {
-    func ev(_ k: TCPEvent.Kind, _ t: TimeInterval, ip: String = "192.0.2.7", port: Int = 443) -> TCPEvent {
-        TCPEvent(kind: k, remote: ip, port: port, at: t)
+    func ev(_ k: TCPEvent.Kind, _ t: TimeInterval, port: Int = 443, lp: Int = 50000, seq: UInt32? = nil) -> TCPEvent {
+        TCPEvent(kind: k, remote: "192.0.2.7", port: port, at: t, localPort: lp, seq: seq)
     }
+    let hit = PassiveCandidate(ip: "192.0.2.7", port: 443, reason: .reset)
+
+    // SNI 過濾的樣子:SYN → SYN-ACK → (ClientHello) → RST,連續三條連線。
     var tr = PassiveTracker()
     var got: PassiveCandidate?
-    // SNI 過濾的樣子:SYN → SYN-ACK → (ClientHello) → RST,連續三次。
     for i in 0..<3 {
         let t = Double(i) * 10
-        _ = tr.feed(ev(.synOut, t))
-        _ = tr.feed(ev(.synAckIn, t + 0.03))
-        got = tr.feed(ev(.rstIn, t + 0.1))
+        _ = tr.feed(ev(.synOut, t, lp: 50000 + i))
+        _ = tr.feed(ev(.synAckIn, t + 0.03, lp: 50000 + i, seq: UInt32.max))
+        got = tr.feed(ev(.rstIn, t + 0.1, lp: 50000 + i, seq: 0))   // 序號繞回也要認得
         if i < 2 { check("reset #\(i + 1) not yet a candidate", got == nil) }
+        check("repeated RST of one connection counts once", tr.feed(ev(.rstIn, t + 0.1, lp: 50000 + i, seq: 0)) == nil)
     }
-    check("third handshake reset → candidate", got == PassiveCandidate(ip: "192.0.2.7", port: 443, reason: .reset))
+    check("third handshake reset → candidate", got == hit)
 
-    var normal = PassiveTracker()
-    var any = false
-    for i in 0..<5 {
-        let t = Double(i) * 100
-        _ = normal.feed(ev(.synOut, t))
-        _ = normal.feed(ev(.synAckIn, t + 0.03))
-        if normal.feed(ev(.rstIn, t + 30)) != nil { any = true }   // 用了 30 秒才關:正常的關閉
+    /// 每次都新開一條連線,然後餵 `rst`;回傳有沒有被判成候選。
+    func fooled(_ rst: (Int, Double) -> [TCPEvent]) -> Bool {
+        var tr = PassiveTracker()
+        var any = false
+        for i in 0..<6 {
+            let t = Double(i) * 10
+            _ = tr.feed(ev(.synOut, t, lp: 50000 + i))
+            _ = tr.feed(ev(.synAckIn, t + 0.03, lp: 50000 + i, seq: 1000))
+            for e in rst(i, t) where tr.feed(e) != nil { any = true }
+        }
+        return any
     }
-    check("late RST (normal close) never a candidate", !any)
+    // 2026-12-23 誤判 Apple / Google / Microsoft 的那種:RST 是另一條舊連線的。
+    check("RST of an older connection is not a handshake reset",
+          !fooled { i, t in [ev(.rstIn, t + 0.1, lp: 40000 + i, seq: 1001)] })
+    check("RST after the server sent data is a normal close",
+          !fooled { i, t in [ev(.rstIn, t + 0.1, lp: 50000 + i, seq: 5321)] })
+    check("RST answering our own close is not a block",
+          !fooled { i, t in [ev(.closeOut, t + 0.05, lp: 50000 + i), ev(.rstIn, t + 0.1, lp: 50000 + i, seq: 1001)] })
+    check("control: same shape with the right seq is a block",
+          fooled { i, t in [ev(.rstIn, t + 0.1, lp: 50000 + i, seq: 1001)] })
 
     var spread = PassiveTracker()
     var spreadHit = false
     for i in 0..<3 {
         let t = Double(i) * 700   // 超過記憶時間,不累計
         _ = spread.feed(ev(.synOut, t))
-        if spread.feed(ev(.rstIn, t + 0.1)) != nil { spreadHit = true }
+        _ = spread.feed(ev(.synAckIn, t + 0.03, seq: 9))
+        if spread.feed(ev(.rstIn, t + 0.1, seq: 10)) != nil { spreadHit = true }
     }
     check("resets far apart don't accumulate", !spreadHit)
 
@@ -467,11 +495,148 @@ do {
     _ = bh.feed(ev(.synOut, 0, port: 22))
     _ = bh.feed(ev(.synOut, 1, port: 22))
     check("SYN retransmit x3 → timeout candidate", bh.feed(ev(.synOut, 3, port: 22)) == PassiveCandidate(ip: "192.0.2.7", port: 22, reason: .timeout))
-    var ok = PassiveTracker()
-    _ = ok.feed(ev(.synOut, 0))
-    _ = ok.feed(ev(.synOut, 1))
-    _ = ok.feed(ev(.synAckIn, 1.5))
-    check("SYN-ACK clears the retransmit count", ok.feed(ev(.synOut, 2)) == nil)
+    var par = PassiveTracker()
+    let burst = (0..<6).compactMap { par.feed(ev(.synOut, Double($0) * 0.01, lp: 51000 + $0)) }
+    check("parallel connections are not retransmits", burst.isEmpty)
+    var refused = PassiveTracker()
+    var last: PassiveCandidate?
+    for i in 0..<3 {
+        _ = refused.feed(ev(.synOut, Double(i), lp: 52000 + i))
+        last = refused.feed(ev(.rstIn, Double(i) + 0.01, lp: 52000 + i, seq: 0))
+    }
+    check("SYN refused x3 → refused candidate", last?.reason == .refused)
+}
+
+print("Bypass addresses")
+check("new addresses go first, old ones kept", Bypass.mergeAddresses(old: ["a", "b"], fresh: ["c", "a"]) == ["c", "a", "b"])
+check("nothing new leaves order untouched", Bypass.mergeAddresses(old: ["a", "b"], fresh: ["b"]) == ["a", "b"])
+check("address list is bounded", Bypass.mergeAddresses(old: (0..<16).map(String.init), fresh: ["x"]).count == 16)
+
+print("SelfHeal")
+do {
+    var h = HealCounter()
+    var gaveUp = false
+    for _ in 0..<4 { gaveUp = gaveUp || h.record(resolved: false, online: true) }
+    check("four in a row is not enough", !gaveUp)
+    check("fifth in a row gives up", h.record(resolved: false, online: true))
+    var g = HealCounter()
+    for _ in 0..<4 { _ = g.record(resolved: false, online: true) }
+    _ = g.record(resolved: false, online: false)
+    check("being offline resets the count", !g.record(resolved: false, online: true) && g.failures == 1)
+    let up = IFF_UP
+    check("vm bridge is not evidence of a network", !NetworkService.countsAsLive(name: "bridge100", flags: up))
+    check("user bridge0 still counts", NetworkService.countsAsLive(name: "bridge0", flags: up))
+    check("en0 counts", NetworkService.countsAsLive(name: "en0", flags: up))
+}
+
+print("Relay")
+do {
+    let rules = Relay.pfRules(port: 12300, include: ["1.2.3.4/32", "192.200.0.0/24"].compactMap { Prefix($0) },
+                              exclude: ["198.51.100.1/32", "127.0.0.1/32"].compactMap { Prefix($0) })
+    let lines = rules.split(separator: "\n").map(String.init)
+    check("rdr per included subnet", lines.filter { $0.hasPrefix("rdr") }.count == 2)
+    check("translation before filtering", lines[0].hasPrefix("rdr") && lines[1].hasPrefix("rdr") && lines[2].hasPrefix("pass"))
+    check("wide prefixes first, exclusions last", lines[2].contains("192.200.0.0/24") && lines.suffix(2).allSatisfy { !$0.contains("route-to") })
+    check("no includes still excludes", Relay.pfRules(port: 1, include: [], exclude: [Prefix("127.0.0.1/32")!]) == "pass out inet proto tcp to 127.0.0.1/32\n")
+
+    check("stranded when source address is gone", Relay.isStranded(origin: "10.0.0.5", addresses: ["127.0.0.1", "10.1.0.9"]))
+    check("not stranded while address remains", !Relay.isStranded(origin: "10.0.0.5", addresses: ["10.0.0.5", "10.1.0.9"]))
+    check("unknown origin → leave it", !Relay.isStranded(origin: "", addresses: ["10.1.0.9"]))
+    check("unreadable or empty addresses → leave it", !Relay.isStranded(origin: "10.0.0.5", addresses: nil) && !Relay.isStranded(origin: "10.0.0.5", addresses: ["127.0.0.1"]))
+
+    func ok(_ s: String) -> String? { if case .success(let v) = Relay.checkRoute(s) { v } else { nil } }
+    check("bare address becomes /32", ok("1.2.3.4") == "1.2.3.4/32")
+    check("host bits cleared", ok("203.0.113.9/24") == "203.0.113.0/24")
+    check("bad octet rejected", ok("999.1.1.1/8") == nil)
+    check("everything rejected", ok("0.0.0.0/0") == nil)
+    check("private rejected", ok("10.0.0.0/8") == nil)
+    check("WARP resolver rejected", ok("162.159.36.0/24") == nil)
+    check("ipv6 rejected", ok("2001:db8::/32") == nil)
+
+    let log = """
+    2026-12-23 11:08:28.159 Df logger[75006:f6612203] c : fatal: failed to establish ssh session (1)
+    2026-12-23 11:08:28.160 Df logger[75006:f6612203]  s: warning: closed channel 438 got cmd=TCP_EOF len=0
+    2026-12-23 11:08:28.170 Df logger[75006:f6612203] c : exiting
+    """
+    check("syslog reason prefers the fatal line", Relay.pickReason(log)?.contains("failed to establish") == true)
+    check("no syslog lines → nil", Relay.pickReason("Timestamp Ty Process") == nil)
+    check("own command line is readable", Relay.commandLine(of: getpid())?.contains("helper-tests") == true)
+}
+
+print("RelayAuto.borrowed")
+do {
+    let now = Date(timeIntervalSince1970: 1_000_000)
+    let id = RelayAuto.Identity(gateway: "10.2.0.250", mac: "0:0:5e:0:53:1", interface: "en0")
+    func pin(_ key: String, _ blocked: Bool, _ age: Double = 60) -> RelayAuto.Pin {
+        .init(key: key, checked: now.addingTimeInterval(-age), blocked: blocked)
+    }
+    check("same gateway device elsewhere, blocked → borrow", RelayAuto.borrowed(for: id, from: [pin("10.1.0.250|0:0:5e:0:53:1", true)], now: now)?.blocked == true)
+    check("never borrow 'open'", RelayAuto.borrowed(for: id, from: [pin("10.1.0.250|0:0:5e:0:53:1", false)], now: now) == nil)
+    check("stale not borrowed", RelayAuto.borrowed(for: id, from: [pin("10.1.0.250|0:0:5e:0:53:1", true, 90000)], now: now) == nil)
+    check("WARP pin not borrowed for WARP-off", RelayAuto.borrowed(for: id, from: [pin("10.1.0.250|0:0:5e:0:53:1|warp", true)], now: now) == nil)
+    check("no mac → nothing to match", RelayAuto.borrowed(for: .init(gateway: "x", mac: "", interface: "en0"), from: [pin("y", true)], now: now) == nil)
+}
+
+print("Upstream")
+do {
+    func bad(_ edit: (inout Upstream.Settings) -> Void) -> Bool {
+        var s = Upstream.Settings(relayHost: "root@192.0.2.1", relayKey: "/Users/x/.ssh/id_ed25519",
+                                  dohURL: "https://dns.example.com/q", dohHost: "dns.example.com", dohIP: "192.0.2.2")
+        edit(&s)
+        return Upstream.validate(s) != nil
+    }
+    check("normal settings pass", !bad { _ in })
+    check("ssh option as host rejected", bad { $0.relayHost = "-oProxyCommand=touch /tmp/x@y" })
+    check("option smuggled through key rejected", bad { $0.relayKey = "/k -oProxyCommand=id" })
+    check("newline rejected", bad { $0.dohHost = "a.example\n1.2.3.4 bank.example" })
+    check("plain http rejected", bad { $0.dohURL = "http://dns.example.com/q" })
+    check("bad ip rejected", bad { $0.dohIP = "999.1.1.1" })
+
+    let hosts = "127.0.0.1 localhost\n"
+    let once = Upstream.pinned(hosts, host: "dns.example.com", ip: "192.0.2.2")
+    check("pin added", once.contains("192.0.2.2  dns.example.com") && once.hasPrefix(hosts))
+    check("pin is idempotent", Upstream.pinned(once, host: "dns.example.com", ip: "192.0.2.2") == once)
+    check("IP endpoint needs no pin", Upstream.pinned(hosts, host: "1.1.1.1", ip: "1.1.1.1") == hosts)
+    check("switching to an IP endpoint removes the old pin", !Upstream.pinned(once, host: "1.1.1.1", ip: "1.1.1.1").contains("dns.example.com"))
+    check("lost end marker keeps the user's lines",
+          Upstream.pinned("a\n# >>> network-switcher >>>\n9.9.9.9 mine\n", host: "", ip: "").contains("9.9.9.9 mine"))
+}
+
+print("Shell")
+do {
+    // 主行程結束、背景子行程還握著管線:不能跟著等 5 秒。
+    let t0 = Date()
+    let r = run("/bin/sh", ["-c", "echo hi; sleep 5 &"], timeout: 10)
+    check("inherited pipe does not block", r.out == "hi\n" && Date().timeIntervalSince(t0) < 3)
+    surviveHangups()
+    var pair: [Int32] = [0, 0]
+    socketpair(AF_UNIX, SOCK_STREAM, 0, &pair)
+    close(pair[1])
+    // 沒有保護的話,這一行會直接結束測試行程(exit 141)。
+    check("writing to a hung-up client is survivable", write(pair[0], "x", 1) == -1 && errno == EPIPE)
+    close(pair[0])
+    check("children keep the default SIGPIPE",
+          run("/bin/bash", ["-c", "yes | head -1; echo ${PIPESTATUS[0]}"], timeout: 5).out == "y\n141\n")
+    let t1 = Date()
+    check("timeout still kills", run("/bin/sleep", ["20"], timeout: 1).status != 0 && Date().timeIntervalSince(t1) < 5)
+}
+
+print("Cached / Worker")
+do {
+    nonisolated(unsafe) var n = 0
+    let c = Cached(ttl: 100) { () -> Int in n += 1; return n }
+    check("cached value reused", c.get() == 1 && c.get() == 1)
+    c.invalidate()
+    check("invalidate forces a reload", c.get() == 2)
+    let w = Worker("test")
+    let gate = DispatchSemaphore(value: 0), started = DispatchSemaphore(value: 0), done = DispatchSemaphore(value: 0)
+    w.submit { started.signal(); gate.wait() }
+    started.wait()
+    let queued = w.submit { done.signal() }
+    let merged = w.submit { done.signal() }
+    gate.signal()
+    check("one waits, the rest merge", queued && !merged && done.wait(timeout: .now() + 2) == .success
+          && done.wait(timeout: .now() + 0.2) == .timedOut)
 }
 
 finish()

@@ -28,12 +28,21 @@ enum NetworkService {
 
     // MARK: - 對外入口
 
-    static func active() -> String? { resolve().name }
+    /// 給選單的狀態用:只問一次、不重試、不寫 log、不 fork 子行程。
+    /// 問不到就是「現在沒有網路」—— 判斷是不是 helper 自己壞了是自檢的事。
+    static func current() -> String? {
+        // 第二條路不能省:GlobalProtect 連著時主要服務是 `gpd.pan`,沒有名稱可讀,
+        // 但主要介面仍是實體網卡,用介面反查得到(2026-12-17 實測)。
+        viaDynamicStore(quiet: true) ?? viaPreferences(quiet: true)
+    }
 
     /// 依序試三條路徑。開機初期 SystemConfiguration 可能還沒把值填好,所以短暫重試。
     static func resolve(retries: Int = 3) -> Resolution {
         for attempt in 0..<max(1, retries) {
-            if let hit = attemptOnce() { return hit }
+            if let hit = attemptOnce() {
+                WarnOnce.retain(prefix: "service:unresolved:", keys: [])
+                return hit
+            }
             if attempt < retries - 1 { usleep(400_000) }
         }
 
@@ -44,10 +53,11 @@ enum NetworkService {
         // 自癒因此不會被觸發 —— 那正是原本沉默壞掉十五小時的樣子。
         // getifaddrs 直接問核心,不經 configd、不 fork 子行程,壞環境下仍然可信。
         let online = route != nil || !live.isEmpty
-        Log.write("""
-            !! 三條路徑都解不出網路服務(預設路由=\(route ?? "無") \
-            介面=\(live.isEmpty ? "無" : live.joined(separator: ",")))
-            """)
+        let evidence = "預設路由=\(route ?? "無") 介面=\(live.isEmpty ? "無" : live.joined(separator: ","))"
+        // 同一種狀況只講一次。離線一個晚上原本會寫上千行同一句話(實測 1136 行),
+        // 把真正有用的紀錄全部輪替掉。證據變了(例如介面出現了)才再講。
+        WarnOnce.retain(prefix: "service:unresolved:", keys: ["service:unresolved:\(evidence)"])
+        WarnOnce.fire("service:unresolved:\(evidence)", "!! 三條路徑都解不出網路服務(\(evidence))")
         return Resolution(name: nil, via: "全部失敗", looksOnline: online)
     }
 
@@ -69,10 +79,10 @@ enum NetworkService {
     // 直接問 configd「現在的主要服務是哪個」。這正是系統自己的判斷,
     // 對 VPN、utun、任何介面一律有效,而且不必解析任何文字。
 
-    private static func viaDynamicStore() -> String? {
+    private static func viaDynamicStore(quiet: Bool = false) -> String? {
         guard let store = SCDynamicStoreCreate(nil, "tw.haco.networkswitcher" as CFString, nil, nil)
         else {
-            Log.write("SCDynamicStore 建立失敗")
+            if !quiet { Log.write("SCDynamicStore 建立失敗") }
             return nil
         }
 
@@ -88,7 +98,11 @@ enum NetworkService {
                let name = setup["UserDefinedName"] as? String, !name.isEmpty {
                 return name
             }
-            Log.write("SCDynamicStore 拿到 \(family) PrimaryService=\(uuid),但讀不到服務名稱")
+            if !quiet {
+                // 某些 VPN(例如 GlobalProtect 的 gpd.pan)是動態服務,本來就沒有設定可讀。
+                WarnOnce.fire("service:unnamed:\(uuid)",
+                              "SCDynamicStore 拿到 \(family) PrimaryService=\(uuid),但讀不到服務名稱")
+            }
         }
         return nil
     }
@@ -98,13 +112,13 @@ enum NetworkService {
     // configd 的動態值讀不到時,改讀設定檔裡的服務清單,
     // 用主要介面的 BSD 名稱(en0 / utun4)反查。
 
-    private static func viaPreferences() -> String? {
-        guard let device = primaryInterface() ?? defaultRouteInterface() else { return nil }
+    private static func viaPreferences(quiet: Bool = false) -> String? {
+        guard let device = primaryInterface() ?? (quiet ? nil : defaultRouteInterface()) else { return nil }
         guard let prefs = SCPreferencesCreate(nil, "tw.haco.networkswitcher" as CFString, nil),
               let set = SCNetworkSetCopyCurrent(prefs),
               let services = SCNetworkSetCopyServices(set) as? [SCNetworkService]
         else {
-            Log.write("SCPreferences 讀不到服務清單")
+            if !quiet { Log.write("SCPreferences 讀不到服務清單") }
             return nil
         }
 
@@ -178,8 +192,32 @@ enum NetworkService {
     ///
     /// PPPoE 的 ppp0 也是 point-to-point,但它有預設路由,`route != nil` 那一半照樣算數,
     /// 自癒不受影響。
-    static func countsAsLive(flags: Int32) -> Bool {
-        flags & IFF_UP != 0 && flags & IFF_LOOPBACK == 0 && flags & IFF_POINTOPOINT == 0
+    ///
+    /// 虛擬機的橋接(`bridge100` 起跳)、`vmenet`、`awdl`/`llw`(AirDrop)也不算:
+    /// 它們的位址是這台機器自己給自己的,拔掉網路線照樣在。2026-12-23 實測離線時
+    /// `預設路由=無 介面=bridge100,bridge101,bridge102`,每次離線都被當成「helper 壞了」。
+    /// 使用者自己建的橋接是 `bridge0`,那可能真的是上網的介面,所以只排除三位數編號的。
+    static func countsAsLive(name: String = "", flags: Int32) -> Bool {
+        if name.range(of: #"^(bridge\d{3}|vmenet|awdl|llw|ap\d)"#, options: .regularExpression) != nil {
+            return false
+        }
+        return flags & IFF_UP != 0 && flags & IFF_LOOPBACK == 0 && flags & IFF_POINTOPOINT == 0
+    }
+
+    /// 這台機器現在所有的 IPv4 位址。nil = 問不到(跟「一個都沒有」不同)。
+    static func ipv4Addresses() -> [(interface: String, address: String)]? {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0, let first = head else { return nil }
+        defer { freeifaddrs(head) }
+        var out: [(String, String)] = []
+        for entry in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            guard let sa = entry.pointee.ifa_addr, Int32(sa.pointee.sa_family) == AF_INET else { continue }
+            var addr = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+            var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            guard inet_ntop(AF_INET, &addr, &buf, socklen_t(buf.count)) != nil else { continue }
+            out.append((String(cString: entry.pointee.ifa_name), String(cString: buf)))
+        }
+        return out
     }
 
     /// 目前帶著可用位址的介面(不含 loopback 與 link-local)。
@@ -194,9 +232,9 @@ enum NetworkService {
         var found: Set<String> = []
         for entry in sequence(first: first, next: { $0.pointee.ifa_next }) {
             let flags = Int32(entry.pointee.ifa_flags)
-            guard countsAsLive(flags: flags), let sa = entry.pointee.ifa_addr else { continue }
-
             let name = String(cString: entry.pointee.ifa_name)
+            guard countsAsLive(name: name, flags: flags), let sa = entry.pointee.ifa_addr else { continue }
+
             switch Int32(sa.pointee.sa_family) {
             case AF_INET:
                 let addr = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
