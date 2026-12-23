@@ -24,7 +24,7 @@ resolve, and Tailscale can't sign in. Network Switcher uses an SSH server you ow
 - **Tailscale just works.** The control plane and every relay node are handled for you.
 - **Works alongside Cloudflare WARP.** Switch it from the panel; the exclusion list is kept up to date.
 - **Several WireGuard tunnels at once.** Import your config files. System-wide DNS is left alone.
-- **NTUT VPN** (beta, 1.2.0). Save your student account and use campus-only systems off campus with one switch. Other traffic is unaffected.
+- **NTUT VPN.** Save your student account and use campus-only systems off campus with one switch. Other traffic is unaffected.
 - **A readable log.** See what just happened and copy diagnostics in one click.
 
 ## Requirements
