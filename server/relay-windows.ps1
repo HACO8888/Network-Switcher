@@ -135,7 +135,15 @@ try {
   Stop-With "安裝失敗,已還原。 / Install failed and was rolled back: $why"
 }
 
-$ip = (Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway -and $_.NetAdapter.Status -eq 'Up' } | Select-Object -First 1).IPv4Address.IPAddress
+# 只是要印給人看的,查不到不能算安裝失敗。不用 Get-NetIPConfiguration:WSL 剛建好虛擬網卡的那一刻
+# 它會丟例外。改問系統「要連外面的話,會用哪個位址」—— UDP 的 Connect 不會真的送出封包。
+$ip = 'THIS_PC_IP'
+try {
+  $udp = New-Object Net.Sockets.UdpClient
+  $udp.Connect('1.1.1.1', 53)
+  $ip = $udp.Client.LocalEndPoint.Address.ToString()
+  $udp.Close()
+} catch { }
 Ok '跳板已啟動,之後開機會自動執行。 / The relay is running and will start at boot.'
 Write-Host ''
 Write-Host "  Mac:   ./quick-install.sh relay@${ip}:$Port"
