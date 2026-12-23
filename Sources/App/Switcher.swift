@@ -25,6 +25,7 @@ final class Switcher {
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var polling = false
     @ObservationIgnored private var failures = 0
+    @ObservationIgnored private var idleRounds = 0
     /// 每送出或完成一個動作就加一。在那之前出發的輪詢帶回來的是舊世界的狀態,要丟掉 ——
     /// 不丟的話,開關按下去、切過去、又閃回來一次。
     @ObservationIgnored private var epoch = 0
@@ -32,7 +33,10 @@ final class Switcher {
     init() {
         // 啟動就問一次 — 否則選單列圖示會停在預設值,直到使用者第一次打開面板。
         refresh()
+        // 隧道清單也先拿好。原本等面板打開才問,那幾列會晚半秒才冒出來,整個面板跟著跳一下。
+        wireguard.reload()
         schedule(watching: false)
+        warmUp(after: 1)
         // 面板一打開就更新,而且開著的時候問得勤一點:使用者正在看。
         // 用視窗通知而不是 onAppear —— MenuBarExtra 的內容不保證每次打開都重新出現。
         let center = NotificationCenter.default
@@ -56,6 +60,32 @@ final class Switcher {
         timer = t
     }
 
+    /// 在使用者點下去之前,先把面板畫過一次(畫在記憶體裡,不會出現在螢幕上)。
+    ///
+    /// 第一次畫要載入字型與圖示,實測 1.2 秒;第二次只要 0.09 秒。那 1.2 秒原本全部發生在
+    /// 點下圖示之後,看起來就是「按了沒反應」。之後每五分鐘再畫一次:App 大半時間閒著,
+    /// 記憶體吃緊時系統會把這些東西換到磁碟,下次打開又會變慢。
+    private func warmUp(after seconds: Double) {
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            guard let self else { return }
+            // 面板正開著就不必,它自己就是熱的。
+            if NSApp?.keyWindow == nil {
+                let host = NSHostingView(rootView: StatusPanel(switcher: self))
+                host.frame = NSRect(origin: .zero, size: host.fittingSize)
+                // 要真的放進視窗(但不顯示):第一次放進視窗的成本佔了將近一半。
+                let window = NSWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: true)
+                window.isReleasedWhenClosed = false
+                window.contentView = host
+                host.layoutSubtreeIfNeeded()
+                if let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+                    host.cacheDisplay(in: host.bounds, to: bitmap)
+                }
+            }
+            warmUp(after: 300)
+        }
+    }
+
     func refresh() {
         // 上一次還沒回來就別再送。助手慢的時候,疊上去只會讓它更慢。
         guard !polling else { return }
@@ -77,7 +107,9 @@ final class Switcher {
                 if failures >= 2 || !e.isConnectionProblem { connectionProblem = e.localizedDescription }
             }
         }
-        if NSApp?.keyWindow != nil { wireguard.reload() }
+        // 沒有人在看的時候每分鐘問一次就好:一輪要逐條問 ifconfig 與 wg。
+        idleRounds += 1
+        if NSApp?.keyWindow != nil || idleRounds % 6 == 0 { wireguard.reload() }
     }
 
     private func act(_ command: String, done: @escaping () -> Void) {

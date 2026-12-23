@@ -126,6 +126,10 @@ daemon() { # $1=標籤  $2...=程式與參數
 		echo '	<key>RunAtLoad</key><true/>'
 		echo '	<key>KeepAlive</key><true/>'
 		echo '	<key>ThrottleInterval</key><integer>5</integer>'
+		# 沒寫的話 macOS 會把它當背景工作限速(優先權 20,一般 App 是 47)。這幾支是使用者
+		# 正在等的:DNS 查詢、選單按下去的動作,還有助手開出來的 sshuttle —— 子行程會繼承限速,
+		# 電腦一忙,經跳板的流量就跟著慢。
+		echo '	<key>ProcessType</key><string>Interactive</string>'
 		echo "	<key>StandardOutPath</key><string>$log</string>"
 		echo "	<key>StandardErrorPath</key><string>$log</string>"
 		echo '</dict></plist>'
@@ -225,6 +229,8 @@ cat > "$AGENT" <<'EOF'
 	<key>ProgramArguments</key>
 	<array><string>/Applications/Network Switcher.app/Contents/MacOS/Network Switcher</string></array>
 	<key>RunAtLoad</key><true/>
+	<!-- 沒寫的話 macOS 會把它當背景工作限速。電腦一忙,點了圖示要等好幾秒面板才出來。 -->
+	<key>ProcessType</key><string>Interactive</string>
 	<!-- 不設 KeepAlive — 選單裡的「結束」要真的能結束。 -->
 </dict></plist>
 EOF

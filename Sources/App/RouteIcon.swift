@@ -68,7 +68,18 @@ enum RouteIcon: String, CaseIterable {
     }
 
     /// template image:顏色由系統(選單列明暗)或 foregroundStyle 決定。
-    func image(_ size: CGFloat = grid) -> NSImage {
+    ///
+    /// 畫過就留著。面板每次更新都會要好幾個,每次重畫沒有意義。
+    @MainActor func image(_ size: CGFloat = grid) -> NSImage {
+        let key = "\(rawValue)@\(size)"
+        if let hit = Self.cache[key] { return hit }
+        let fresh = make(size)
+        Self.cache[key] = fresh
+        return fresh
+    }
+    @MainActor private static var cache: [String: NSImage] = [:]
+
+    private func make(_ size: CGFloat) -> NSImage {
         // 「沒有網路」全系統都用同一個符號,自己畫一個只會更難認。
         if self == .offline, let symbol = NSImage(systemSymbolName: "wifi.slash", accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: size * 0.8, weight: .semibold)) {
