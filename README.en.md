@@ -31,7 +31,7 @@ resolve, and Tailscale can't sign in. Network Switcher uses an SSH server you ow
 
 - macOS 14 or later, on Apple Silicon or Intel
 - [Homebrew](https://brew.sh)
-- A Linux server you can SSH into, outside the network that blocks you. The smallest plan is enough (1 vCPU, 512 MB)
+- A server outside the network that blocks you: any major Linux, a Windows PC, or a NAS with Docker. The smallest plan is enough (1 vCPU, 512 MB). See [Relay servers](#relay-servers)
 
 Pick a server close to you, since relayed traffic makes the detour through it.
 
@@ -69,6 +69,7 @@ and run it again. Finished steps are skipped.
 
 ```sh
 ./quick-install.sh root@203.0.113.10            # name the server up front
+./quick-install.sh relay@203.0.113.10:2222      # SSH on another port
 ./quick-install.sh --key ~/.ssh/relay root@…    # use another key (created if missing)
 ./quick-install.sh --relay-only root@…          # set up the server and config.sh, don't install
 ```
@@ -76,6 +77,32 @@ and run it again. Finished steps are skipped.
 To do it by hand, run `cp config.example.sh config.sh`, fill it in, then run `./build.sh && sudo ./install.sh`.
 
 </details>
+
+## Relay servers
+
+**Linux:** nothing to prepare; the installer sets it up over SSH. Tested on Debian, Ubuntu, Kali, Fedora, Rocky,
+AlmaLinux, CentOS Stream, Oracle Linux, Amazon Linux, openSUSE, Alpine, Arch, Void and Photon OS.
+
+**Docker** (Synology, QNAP, Unraid, TrueNAS and so on):
+
+```sh
+docker run -d --name relay --restart unless-stopped -p 2222:22 \
+  -v network-switcher-relay:/data \
+  -e PUBLIC_KEY="your Mac's public key" \
+  ghcr.io/haco8888/network-switcher-relay
+```
+
+**Windows** 10 (2004 or later) and 11, in PowerShell run as Administrator:
+
+```powershell
+irm https://raw.githubusercontent.com/HACO8888/Network-Switcher/main/server/relay-windows.ps1 -OutFile relay.ps1
+powershell -ExecutionPolicy Bypass -File .\relay.ps1
+```
+
+It runs the same relay inside WSL, starts at boot and can't see your Windows files. Add `-Remove` to undo everything.
+
+For Docker and Windows, show your Mac's public key with `cat ~/.ssh/id_ed25519.pub` (create one with
+`ssh-keygen -t ed25519`), then run `./quick-install.sh relay@SERVER_IP:2222` on the Mac.
 
 ## Usage
 

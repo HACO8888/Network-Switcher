@@ -157,7 +157,8 @@ fi
 # ── 2. 金鑰 ────────────────────────────────────────────────────────────
 step "2/3 設定跳板主機"
 if [ -z "$RELAY_HOST" ]; then
-	log_info "需要一台待在會擋你的網路之外、能 SSH 進去的 Linux(最小方案就夠)"
+	log_info "需要一台待在會擋你的網路之外的主機。各種 Linux 都行,Windows 與 NAS 也有現成的裝法:"
+	log_info "https://github.com/HACO8888/Network-Switcher/blob/main/docs/relay-host-setup.md"
 	RELAY_HOST="$(ask "跳板主機(例如 root@203.0.113.10)" "")"
 fi
 case "$RELAY_HOST" in *@*) ;; ?*) RELAY_HOST="root@$RELAY_HOST" ;; esac

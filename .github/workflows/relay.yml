@@ -7,7 +7,7 @@ name: relay
 on:
   push:
     branches: [main, 'relay-*']
-    paths: [server/**, .github/workflows/relay.yml]
+    paths: [server/**, scripts/test-relay-hosts.sh, .github/workflows/relay.yml]
     tags: ['v*']
   workflow_dispatch:
 
@@ -31,6 +31,13 @@ jobs:
           sha256sum relay-rootfs-${{ matrix.arch }}.tar.gz > relay-rootfs-${{ matrix.arch }}.tar.gz.sha256
       - uses: actions/upload-artifact@v4
         with: { name: 'relay-rootfs-${{ matrix.arch }}', path: 'relay-rootfs-*' }
+
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./scripts/test-relay-hosts.sh
 
   windows:
     needs: rootfs
@@ -63,7 +70,7 @@ jobs:
 
   image:
     if: github.ref_name == 'main' || github.ref_type == 'tag'
-    needs: windows
+    needs: [linux, windows]
     runs-on: ubuntu-latest
     permissions: { contents: read, packages: write }
     steps:
@@ -87,7 +94,7 @@ jobs:
 
   release:
     if: github.ref_type == 'tag'
-    needs: windows
+    needs: [linux, windows]
     runs-on: ubuntu-latest
     permissions: { contents: write }
     steps:

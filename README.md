@@ -28,10 +28,11 @@ Network Switcher 用一台你自己的 SSH 主機當跳板,**只有被擋的東�
 
 - macOS 14 以上(Apple Silicon 或 Intel)
 - [Homebrew](https://brew.sh)
-- 一台能 SSH 進去、放在會擋你的網路之外的 Linux 主機。最小的方案就夠(1 vCPU / 512 MB)
+- 一台放在會擋你的網路之外的主機。各種 Linux、Windows、NAS(Docker)都可以,最小的方案就夠(1 vCPU / 512 MB)。
+  [支援的系統與安裝方法](docs/relay-host-setup.md#哪些系統可以當跳板)
 
 主機離你越近越好,走跳板的流量都要繞經它。台灣的使用者可以考慮
-[Lazco Cloud](https://cloud.lazco.tw)(在地節點),任何能 SSH 的主機都可以。
+[Lazco Cloud](https://cloud.lazco.tw)(在地節點)。
 
 ## 安裝
 
@@ -65,6 +66,7 @@ cd Network-Switcher
 
 ```sh
 ./quick-install.sh root@203.0.113.10            # 直接指定跳板主機
+./quick-install.sh relay@203.0.113.10:2222      # SSH 不在 22 埠
 ./quick-install.sh --key ~/.ssh/relay root@…    # 用另一把金鑰(沒有就幫你產)
 ./quick-install.sh --relay-only root@…          # 只設定主機與 config.sh,不安裝
 ```

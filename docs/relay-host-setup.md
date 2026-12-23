@@ -47,7 +47,7 @@ sshuttle 會把伺服器端的程式碼**臨時送過去**,用遠端的 python3 
 主機上實際執行的是 `server/setup-relay.sh`,要單獨跑:
 
 ```sh
-ssh root@你的主機IP bash -s -- "$(cat ~/.ssh/id_ed25519.pub)" < server/setup-relay.sh
+ssh root@你的主機IP sh -s -- "$(cat ~/.ssh/id_ed25519.pub)" < server/setup-relay.sh
 ```
 
 它會:
@@ -64,6 +64,59 @@ ssh root@你的主機IP bash -s -- "$(cat ~/.ssh/id_ed25519.pub)" < server/setup
 ```sh
 ssh-keygen -t ed25519 -C "network-switcher"
 ```
+
+## 哪些系統可以當跳板
+
+`quick-install.sh` 會自己認系統、選對的套件管理員。下面這些都用 `scripts/test-relay-hosts.sh` 實測過:
+從只有密碼登入開始,放金鑰、關密碼、最後真的用 sshuttle 經過它連到別的地方。
+
+| 系統 | 測過的版本 |
+|---|---|
+| Debian / Kali | 11、12、13 / rolling |
+| Ubuntu | 20.04、22.04、24.04(含用 `ubuntu` 這種帳號加 sudo 登入) |
+| Fedora | 最新版 |
+| RHEL 系 | Rocky 8、9,AlmaLinux 10,CentOS Stream 9,Oracle Linux 9 |
+| Amazon Linux | 2、2023 |
+| openSUSE | Leap 15、Tumbleweed |
+| Alpine | 3.16、最新版 |
+| Arch / Void / Photon OS | 最新版 / 最新版 / 5 |
+| Windows | Windows Server 2025(見下面) |
+
+也支援但**沒有實測**:Gentoo、Solus、OpenWrt、FreeBSD、OpenBSD、NetBSD。
+NixOS 的套件要寫在設定檔裡,腳本會告訴你要加哪一行。
+
+不是 root 也可以,寫成 `ubuntu@主機` 就好;要安裝 python3 時需要免密碼的 sudo。
+
+### 用 Docker(NAS、或不想動到主機設定)
+
+Synology、QNAP、Unraid、TrueNAS,任何有 Docker 的機器:
+
+```sh
+docker run -d --name relay --restart unless-stopped -p 2222:22 \
+  -v network-switcher-relay:/data \
+  -e PUBLIC_KEY="貼上你 Mac 的公鑰" \
+  ghcr.io/haco8888/network-switcher-relay
+```
+
+公鑰在 Mac 上用 `cat ~/.ssh/id_ed25519.pub` 看,沒有的話先跑 `ssh-keygen -t ed25519`。
+之後在 Mac 上跑 `./quick-install.sh relay@主機IP:2222`。
+
+容器裡只有 SSH 與 python3,只能用金鑰登入,沒有 root 登入、沒有任何 SSH 轉發。
+`/data` 放主機金鑰,**不要省略那個 volume** —— 重建時換了金鑰,Mac 會當成主機被冒充而拒絕連線。
+
+### Windows
+
+Windows 10(2004 以上)或 11。用**系統管理員身分**開 PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/HACO8888/Network-Switcher/main/server/relay-windows.ps1 -OutFile relay.ps1
+powershell -ExecutionPolicy Bypass -File .\relay.ps1
+```
+
+它會問你 Mac 的公鑰,然後在 WSL 裡跑跟上面同一份跳板,開機自動啟動。看不到 Windows 的檔案。
+沒裝過 WSL 的話會先幫你裝,重開機後再跑一次。移除:同一個指令後面加 `-Remove`。
+
+電腦在路由器後面的話,要把 TCP 2222 轉給它,Mac 上填對外的 IP。
 
 ## 填進設定檔
 

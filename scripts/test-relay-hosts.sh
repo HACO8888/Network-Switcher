@@ -38,7 +38,7 @@ opensuse-tumbleweed|opensuse/tumbleweed|zypper -n -q install openssh-server shad
 alpine|alpine:latest|apk add -q openssh
 alpine-3.16|alpine:3.16|apk add -q openssh
 arch|--platform=linux/amd64 archlinux:latest|sed -i 's/^#*DisableSandbox.*/DisableSandbox/' /etc/pacman.conf; pacman -Syu --noconfirm --needed openssh
-void|ghcr.io/void-linux/void-glibc-full:latest|xbps-install -Syu xbps; xbps-install -Sy openssh
+void|ghcr.io/void-linux/void-glibc-full:latest|xbps-install -Syu xbps; xbps-install -Sy openssh bash
 ubuntu-sudo-user|ubuntu:24.04|$APT sudo; useradd -m -s /bin/bash cloud; echo 'cloud:testpw' | chpasswd; echo 'cloud ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/cloud
 debian-dropin|debian:13-slim|$APT; echo 'PasswordAuthentication yes' > /etc/ssh/sshd_config.d/50-cloud-init.conf
 "
@@ -72,6 +72,20 @@ KEYED="ssh -i /key $O -o BatchMode=yes -o IdentitiesOnly=yes"
 ip route add default dev eth0
 cp /w/key /key; chmod 600 /key; PUB="$(cat /w/key.pub)"
 fail() { echo "FAIL $1"; echo "$2" | tail -6; exit 1; }
+through() { # 真的經過它連到只有它看得到的網站
+	curl -s -m 3 "http://$2/" && fail "測試環境不對:不經跳板也連得到" ""
+	sshuttle -r "$1" "$2/32" -e "$KEYED" > /tmp/s.log 2>&1 &
+	for _ in $(seq 20); do sleep 1; [ "$(curl -s -m 3 "http://$2/")" = REACHED ] && return 0; done
+	fail "sshuttle" "$(cat /tmp/s.log)"
+}
+if [ "${3:-}" = container ]; then
+	for _ in $(seq 40); do $KEYED "$1" true 2>/dev/null && break; sleep 1; done
+	$KEYED "$1" true || fail "金鑰登入" ""
+	ssh $O -o BatchMode=yes "$1" true 2>/dev/null && fail "沒有金鑰也進得去" ""
+	$KEYED "root@${1#*@}" true 2>/dev/null && fail "root 登得進去" ""
+	through "$1" "$2"
+	echo "OK $($KEYED "$1" python3 -V) · 現成的容器"; exit 0
+fi
 for _ in $(seq 40); do sshpass -p testpw ssh $O "$1" true 2>/dev/null && break; sleep 1; done
 out="$(sshpass -p testpw ssh $O "$1" sh -s -- --keep-password "$PUB" < /w/setup-relay.sh 2>&1)" || fail "設定" "$out"
 $KEYED "$1" true || fail "金鑰登入" "$out"
@@ -82,10 +96,7 @@ sshpass -p testpw ssh $O -o PubkeyAuthentication=no "$1" true 2>/dev/null && fai
 again="$($KEYED "$1" sh -s -- "$PUB" < /w/setup-relay.sh 2>&1)" || fail "重跑" "$again"
 sleep 1
 [ "$($KEYED "$1" 'cat ~/.ssh/authorized_keys' | grep -c "test key")" = 1 ] || fail "重跑之後金鑰重複" "$again"
-curl -s -m 3 "http://$2/" && fail "測試環境不對:不經跳板也連得到" ""
-sshuttle -r "$1" "$2/32" -e "$KEYED" > /tmp/s.log 2>&1 &
-for _ in $(seq 20); do sleep 1; [ "$(curl -s -m 3 "http://$2/")" = REACHED ] && ok=1 && break; done
-[ "${ok:-}" = 1 ] || fail "sshuttle" "$(cat /tmp/s.log)"
+through "$1" "$2"
 echo "OK $(echo "$out" | grep -oE 'python3 [0-9.]+' | head -1) · $($KEYED "$1" 'sshd -V 2>&1 || ssh -V 2>&1' | grep -oE 'OpenSSH_[0-9.p]+' | head -1)"
 CLIENT
 
@@ -96,7 +107,7 @@ one() { # $1=名稱 $2=映像檔 $3=安裝指令
 	cat > "$WORK/$name/Dockerfile" <<DOCKER
 FROM $2
 RUN $3
-RUN mkdir -p /run/sshd /var/empty && ssh-keygen -A && echo 'root:testpw' | chpasswd && \\
+RUN mkdir -p /run/sshd /var/empty && ssh-keygen -A && (echo 'root:testpw' | chpasswd -c SHA512 2>/dev/null || echo 'root:testpw' | chpasswd) && \\
 	(grep -v -iE '^(PermitRootLogin|PasswordAuthentication)' /etc/ssh/sshd_config; echo 'PermitRootLogin yes'; echo 'PasswordAuthentication yes') > /tmp/c && cat /tmp/c > /etc/ssh/sshd_config
 CMD ["/bin/sh", "-c", "exec \$(command -v sshd || echo /usr/sbin/sshd) -D -e"]
 DOCKER
@@ -118,6 +129,23 @@ DOCKER
 	docker rm -f "$NET-$name" >/dev/null 2>&1
 	docker rmi "$NET-$name" >/dev/null 2>&1
 }
+
+container() { # server/relay-image:Windows、NAS 用的那一份
+	local name=container out
+	mkdir -p "$WORK/$name"
+	docker build -q -t $NET-$name server/relay-image >/dev/null &&
+		docker run -d --label $NET --name $NET-$name --network $NET-back -e PUBLIC_KEY="$(cat "$WORK/key.pub")" $NET-$name >/dev/null &&
+		docker network connect $NET-front $NET-$name
+	out="$(docker run --rm --label $NET --network $NET-front --cap-add NET_ADMIN -v "$WORK:/w:ro" $NET-client \
+		bash /w/client.sh "relay@$NET-$name" "$TARGET" container 2>&1)"
+	if [[ "$out" == OK* ]]; then
+		printf '  \033[0;32m[✓]\033[0m %-22s %s\n' "$name" "${out#OK }"; echo pass > "$WORK/$name/result"
+	else
+		printf '  \033[0;31m[✗]\033[0m %-22s %s\n' "$name" "$out"; echo fail > "$WORK/$name/result"
+	fi
+	docker rmi -f $NET-$name >/dev/null 2>&1
+}
+[[ container == *"${1:-}"* ]] && container
 
 running=0
 while IFS='|' read -r name image install; do
