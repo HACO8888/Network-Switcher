@@ -236,6 +236,8 @@ cat > "$AGENT" <<'EOF'
 EOF
 chown root:wheel "$AGENT"; chmod 644 "$AGENT"
 UID_OF_USER="$(id -u "$REAL_USER")"
+# 使用者自己點開的那個不歸 launchd 管,bootout 收不到,不關的話選單列上會有兩個圖示。
+pkill -f "^/Applications/Network Switcher.app/Contents/MacOS/" 2>/dev/null || true
 launchctl bootout "gui/$UID_OF_USER/tw.haco.networkswitcher.app" 2>/dev/null || true
 launchctl bootstrap "gui/$UID_OF_USER" "$AGENT" 2>/dev/null || true
 echo "  ✓ tw.haco.networkswitcher.app"
