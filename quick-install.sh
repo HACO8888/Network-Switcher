@@ -81,6 +81,26 @@ confirm() { # $1=問題,預設是
 	case "$answer" in [Nn]*) return 1 ;; *) return 0 ;; esac
 }
 
+CURRENT=""
+install_now() {
+	step "安裝"
+	if [ "$PREBUILT" = 0 ]; then
+		log_info "編譯中(約一分鐘)"
+		./build.sh || die "編譯失敗"
+	fi
+	log_info "接下來需要這台 Mac 的管理者密碼"
+	sudo ./install.sh || die "安裝沒有完成"
+
+	echo ""
+	print_divider
+	echo ""
+	log_success "裝好了,選單列右側會出現路牌圖示"
+	echo -e "  跳板主機:  ${_CLI_CYAN}${RELAY_HOST:-$CURRENT}${_CLI_NC}"
+	echo -e "  設定檔:    ${_CLI_BLUE}$PWD/config.sh${_CLI_NC} ${_CLI_GRAY}(改完重跑 sudo ./install.sh)${_CLI_NC}"
+	echo -e "  移除:      ${_CLI_GRAY}sudo ./uninstall.sh${_CLI_NC}"
+	echo ""
+}
+
 [ "$(uname)" = Darwin ] || die "這支要在 Mac 上跑,它會自己連去設定跳板主機"
 # 整支用 root 跑的話,金鑰會產在 root 的家目錄,Homebrew 也會拒絕執行。
 [ "$(id -u)" != 0 ] || die "不要用 sudo 跑" "需要管理者密碼的那一步會自己問"
@@ -89,12 +109,15 @@ confirm() { # $1=問題,預設是
 if ! [ -w . ]; then
 	DEST="$HOME/Network Switcher"
 	log_info "安裝檔在唯讀磁碟上,複製到 ${_CLI_BLUE}$DEST${_CLI_NC}"
+	# 先清掉舊的程式:直接蓋上去的話,新版已經拿掉的檔案會留在 App 裡面,簽章就壞了。
+	# 只刪 build,使用者的 config.sh 不動。
+	rm -rf "${DEST:?}/build"
 	mkdir -p "$DEST" && cp -R ./ "$DEST/" || die "複製失敗"
 	cd "$DEST" || exit 1
 fi
 
 # ── 1. Mac 上的工具 ────────────────────────────────────────────────────
-step "1/4 檢查這台 Mac"
+step "1/3 檢查這台 Mac"
 [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 14 ] || die "需要 macOS 14 以上"
 PREBUILT=0
 if [ -x build/networkswitcher-helper ] && [ -d "build/Network Switcher.app" ]; then
@@ -121,8 +144,18 @@ else
 	has sshuttle && log_success "sshuttle 可用" || die "沒有 sshuttle,跳板開不起來" "brew install sshuttle"
 fi
 
+# ── 更新 ───────────────────────────────────────────────────────────────
+# 裝過的人再跑一次多半是要更新,不該從頭問一輪。要換主機的話選 n,或直接把新主機寫在後面。
+if [ -f config.sh ] && [ -z "$RELAY_HOST" ] && [ "$SKIP_INSTALL" = 0 ]; then
+	CURRENT="$(. ./config.sh >/dev/null 2>&1; printf '%s' "${RELAY_HOST:-}")"
+	if [ -n "$CURRENT" ] && confirm "沿用現在的設定(跳板 $CURRENT)?"; then
+		install_now
+		exit 0
+	fi
+fi
+
 # ── 2. 金鑰 ────────────────────────────────────────────────────────────
-step "2/4 設定跳板主機"
+step "2/3 設定跳板主機"
 if [ -z "$RELAY_HOST" ]; then
 	log_info "需要一台待在會擋你的網路之外、能 SSH 進去的 Linux(最小方案就夠)"
 	RELAY_HOST="$(ask "跳板主機(例如 root@203.0.113.10)" "")"
@@ -184,7 +217,7 @@ if [ "$(key_login 'id -u')" = 0 ]; then
 fi
 
 # ── 3. 設定檔 ──────────────────────────────────────────────────────────
-step "3/4 產生設定"
+step "3/3 產生設定"
 WRITE=1
 if [ -f config.sh ]; then
 	confirm "已經有 config.sh,要用新的設定覆蓋嗎?(舊的會備份)" || WRITE=0
@@ -226,19 +259,4 @@ if [ "$SKIP_INSTALL" = 1 ]; then
 	echo ""
 	exit 0
 fi
-step "4/4 安裝"
-if [ "$PREBUILT" = 0 ]; then
-	log_info "編譯中(約一分鐘)"
-	./build.sh || die "編譯失敗"
-fi
-log_info "接下來需要這台 Mac 的管理者密碼"
-sudo ./install.sh || die "安裝沒有完成"
-
-echo ""
-print_divider
-echo ""
-log_success "裝好了,選單列右側會出現路牌圖示"
-echo -e "  跳板主機:  ${_CLI_CYAN}$RELAY_HOST${_CLI_NC}"
-echo -e "  設定檔:    ${_CLI_BLUE}$PWD/config.sh${_CLI_NC} ${_CLI_GRAY}(改完重跑 sudo ./install.sh)${_CLI_NC}"
-echo -e "  移除:      ${_CLI_GRAY}sudo ./uninstall.sh${_CLI_NC}"
-echo ""
+install_now

@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 
 APP_NAME="Network Switcher"
 BUNDLE="build/$APP_NAME.app"
-VERSION="1.2.0"
+VERSION="1.2.1"
 
 # 一定要指定最低系統版本。不指定的話 swiftc 用**編譯這台的版本**當下限 ——
 # 在 macOS 27 上編出來的程式,別人的 14、15、26 全都打不開,而 Info.plist 還寫著支援 14。

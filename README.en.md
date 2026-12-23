@@ -37,7 +37,16 @@ Pick a server close to you, since relayed traffic makes the detour through it.
 
 ## Install
 
-**Download:** get the dmg from [Releases](https://github.com/HACO8888/Network-Switcher/releases), open it, then run this in Terminal:
+Open Terminal and paste this line:
+
+```sh
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/HACO8888/Network-Switcher/main/get.sh)"
+```
+
+It downloads the latest release, checks its signature and walks you through setup. Run the same line again to
+**update**; your settings are kept.
+
+**Manual download:** get the dmg from [Releases](https://github.com/HACO8888/Network-Switcher/releases), open it, then run:
 
 ```sh
 bash "/Volumes/Network Switcher/quick-install.sh"

@@ -172,8 +172,10 @@ enum CampusVPN {
             state.value = State(phase: .stopping, message: "正在中斷")
         }
         queue.async {
+            let was = runningPID != nil
             stop()
             state.value = State()
+            if was { Log.write("校園 VPN 已中斷(使用者關閉)") }
         }
         return ["ok": true]
     }

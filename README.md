@@ -35,7 +35,15 @@ Network Switcher 用一台你自己的 SSH 主機當跳板,**只有被擋的東�
 
 ## 安裝
 
-**下載版**:到 [Releases](https://github.com/HACO8888/Network-Switcher/releases) 下載 dmg,打開後在終端機執行:
+打開「終端機」,貼上這一行:
+
+```sh
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/HACO8888/Network-Switcher/main/get.sh)"
+```
+
+它會下載最新版、確認簽章,再一步一步帶你裝好。**更新**也是同一行,會沿用原本的設定。
+
+**自己下載**:到 [Releases](https://github.com/HACO8888/Network-Switcher/releases) 下載 dmg,打開後執行:
 
 ```sh
 bash "/Volumes/Network Switcher/quick-install.sh"
