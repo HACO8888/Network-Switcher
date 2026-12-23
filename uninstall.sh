@@ -87,6 +87,7 @@ rm -f /usr/local/libexec/networkswitcher-helper /usr/local/libexec/networkswitch
       /var/run/networkswitcher-sshuttle.pid /var/run/networkswitcher-sshuttle.origin /var/run/dnsswitcher-sshuttle.pid
 rm -f /var/log/networkswitcher-*.log /var/log/networkswitcher-*.log.1 \
       /var/log/dnsswitcher-*.log /var/log/dnsswitcher-*.log.1
+rm -rf /usr/local/libexec/networkswitcher-tools
 rm -rf "/Applications/Network Switcher.app" "/Applications/DNS Switcher.app"
 ifconfig lo0 -alias 127.0.0.2 2>/dev/null
 

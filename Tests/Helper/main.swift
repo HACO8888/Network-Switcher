@@ -594,6 +594,21 @@ do {
     check("no mac → nothing to match", RelayAuto.borrowed(for: .init(gateway: "x", mac: "", interface: "en0"), from: [pin("y", true)], now: now) == nil)
 }
 
+print("Tools")
+do {
+    check("tools only come from the protected folder", [WireGuard.goPath, WireGuard.wgPath, CampusVPN.openconnectPath, Relay.sshuttlePath].compactMap { $0 }.allSatisfy { $0.hasPrefix("/usr/local/libexec/networkswitcher-tools/") })
+    check("missing tool is nil, never a fallback", Tools.path("no-such-tool") == nil)
+    check("VPN trusts only the exported system roots", CampusVPN.configText(user: "114AB0000").contains("no-system-trust\ncafile=/usr/local/libexec/networkswitcher-tools/roots.pem"))
+    // 助手的原始碼裡不該再出現 Homebrew 的執行檔路徑(收舊行程的那份清單除外)。
+    let here = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../Sources/Helper").standardizedFileURL
+    let offenders = ((try? FileManager.default.contentsOfDirectory(at: here, includingPropertiesForKeys: nil)) ?? []).filter { f in
+        ((try? String(contentsOf: f, encoding: .utf8)) ?? "").split(separator: "\n").contains { l in
+            l.contains("\"/opt/homebrew") && !l.contains("sshuttleLocations")
+        }
+    }
+    check("no Homebrew path is executed by the helper", offenders.isEmpty)
+}
+
 print("Upstream")
 do {
     func bad(_ edit: (inout Upstream.Settings) -> Void) -> Bool {

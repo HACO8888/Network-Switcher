@@ -425,6 +425,22 @@ register(): 失敗 — Operation not permitted (SMAppServiceErrorDomain code=1)
 
 執行期行為兩者相同:root daemon 常駐、切換零密碼、App 本身不需要特權。
 
+### root 只執行 root 改得動的檔案
+
+助手是常駐的 root。它執行的任何一個檔案只要使用者帳號改得動,就等於「任何以你身分執行的程式都能拿到 root」。
+原本直接跑 `/opt/homebrew/bin/sshuttle` 就是這樣 —— Homebrew 的檔案屬於使用者自己。
+
+| 工具 | 怎麼處理 |
+|---|---|
+| sshuttle、wireguard-go、wg、openconnect | `protect-tools.sh` 在安裝時複製到 `/usr/local/libexec/networkswitcher-tools`(root 所有) |
+| tailscale、warp-cli | 不需要 root,用登入中的使用者身分執行(`runAsUser`) |
+
+兩個不明顯的地方:
+
+- **只搬檔案不夠。** openconnect 用的 p11-kit 會照編進去的路徑回 Homebrew 載入外掛。所以複製之後要把
+  執行檔裡的 Homebrew 路徑改掉。檢查方法:`DYLD_PRINT_LIBRARIES=1 <工具> 2>&1 | grep homebrew` 應該是空的。
+- **不要加退路。** 受保護的那份不在時就明講缺什麼,不能退回 Homebrew 的,有退路等於沒修。
+
 ### 為什麼自己寫轉發器
 
 原本要用 `cloudflared proxy-dns`,但**該功能在 cloudflared 2026.2.0 已被移除**。

@@ -27,6 +27,8 @@
 - **不要用預設路由去偵測「這個網路擋不擋 Tailscale」。** `tailscaled` 會繞過其他 VPN
   直接走實體介面,而 WARP 連著時預設路由是 utun —— 量錯路會得到相反的結論。
   對照組走預設路由、探測綁實體介面,兩者不能互換。
+- **不要讓 root 執行使用者改得動的檔案。** 新工具要加進 `protect-tools.sh` 並用 `Tools.path()`;
+  不需要 root 的用 `runAsUser()`。理由見 `docs/internals.md`。
 - **不要 commit 使用者在途的改動。** 這個 repo 的工作區經常同時有多個未完成的變更;
   只提交自己這次動到的檔案,`git add -A` 會把別人的東西一起帶走。
 - **不要自己加 Claude 署名。**

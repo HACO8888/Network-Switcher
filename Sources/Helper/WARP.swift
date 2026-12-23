@@ -137,7 +137,7 @@ enum WARP {
         // 子行程在鎖外面跑 —— 鎖住等 warp-cli 的話,其他執行緒會跟著排隊。
         var fresh: Bool?
         if FileManager.default.isExecutableFile(atPath: cli) {
-            fresh = parseConnected(run(cli, ["--accept-tos", "status"], timeout: 8).out)
+            fresh = parseConnected(runAsUser(cli, ["--accept-tos", "status"], timeout: 8).out)
         } else {
             fresh = false   // 沒裝 WARP 是確定的答案,不是讀不到
         }
@@ -167,7 +167,7 @@ enum WARP {
         }
         userTurnedOff.value = !on
         return Activity.during(on ? "正在連上 WARP" : "正在中斷 WARP") {
-            let r = run(cli, ["--accept-tos", on ? "connect" : "disconnect"], timeout: 20)
+            let r = runAsUser(cli, ["--accept-tos", on ? "connect" : "disconnect"], timeout: 20)
             guard r.status == 0 else {
                 return ["ok": false, "error": "WARP:\(r.out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))"]
             }
@@ -367,7 +367,7 @@ enum WARP {
         guard FileManager.default.isExecutableFile(atPath: cli) else { return }
 
         // 先決條件。任何一個讀不到就不動 —— 不是「不確定,先加加看」。
-        let registration = run(cli, ["--accept-tos", "registration", "show"], timeout: 15)
+        let registration = runAsUser(cli, ["--accept-tos", "registration", "show"], timeout: 15)
         guard let account = parseAccountType(registration.out) else {
             WarnOnce.fire("unreadable:registration", "\(reason):讀不到 WARP 註冊狀態,排除清單不動",
                           every: unreadableReplay)
@@ -378,7 +378,7 @@ enum WARP {
             WarnOnce.fire("team", "WARP 帳號是 \(account),本機 warp-cli 改不動排除清單;請照 docs/internals.md 在 Zero Trust 後台設")
             return
         }
-        let settings = run(cli, ["--accept-tos", "settings"], timeout: 15)
+        let settings = runAsUser(cli, ["--accept-tos", "settings"], timeout: 15)
         guard let exclude = parseIsExcludeMode(settings.out) else {
             WarnOnce.fire("unreadable:mode", "\(reason):讀不到 WARP split tunnel 模式,排除清單不動",
                           every: unreadableReplay)
@@ -391,9 +391,9 @@ enum WARP {
         }
 
         // 現況。三個清單任何一個讀失敗就整輪放棄,免得對一半的資料算差集。
-        let ipList = run(cli, ["--accept-tos", "tunnel", "ip", "list"], timeout: 15)
-        let hostList = run(cli, ["--accept-tos", "tunnel", "host", "list"], timeout: 15)
-        let fbList = run(cli, ["--accept-tos", "dns", "fallback", "list"], timeout: 15)
+        let ipList = runAsUser(cli, ["--accept-tos", "tunnel", "ip", "list"], timeout: 15)
+        let hostList = runAsUser(cli, ["--accept-tos", "tunnel", "host", "list"], timeout: 15)
+        let fbList = runAsUser(cli, ["--accept-tos", "dns", "fallback", "list"], timeout: 15)
         guard ipList.status == 0, hostList.status == 0, fbList.status == 0 else {
             WarnOnce.fire("unreadable:lists", "\(reason):warp-cli 清單讀取失敗,排除清單不動",
                           every: unreadableReplay)
@@ -458,7 +458,7 @@ enum WARP {
 
         // 改設定前記下連線狀態。改完 WARP 有時斷、有時不斷(同一天兩種都遇過),
         // 所以原本連著的一律 connect —— 對已連線的 WARP 它是無害的。
-        let connected = parseConnected(run(cli, ["--accept-tos", "status"], timeout: 15).out)
+        let connected = parseConnected(runAsUser(cli, ["--accept-tos", "status"], timeout: 15).out)
         if connected == nil { Log.write("\(reason):讀不到 WARP 連線狀態,改完設定不會自動重連") }
         let wasConnected = connected ?? false
         // 現在連著,代表之前那次「關掉」已經過去了(可能從官方 App 又打開)。
@@ -475,7 +475,7 @@ enum WARP {
         func apply(_ args: [String], _ label: String, _ item: String) -> Bool {
             let key = "apply:\(item)"
             attempted.insert(key)
-            let r = run(cli, ["--accept-tos"] + args, timeout: 20)
+            let r = runAsUser(cli, ["--accept-tos"] + args, timeout: 20)
             if r.status == 0 {
                 Log.write("WARP 排除清單:\(label)")
                 WarnOnce.clear(key)
@@ -529,7 +529,7 @@ enum WARP {
         // 偶爾才做 —— 一條永遠被拒絕的項目會讓這裡變成每分鐘重連一次,
         // 而 WARP 每次重連都會短暫斷流。沒有任何設定真的改到,就沒有東西需要復原。
         if wasConnected, anySucceeded, !userTurnedOff.value {
-            let r = run(cli, ["--accept-tos", "connect"], timeout: 20)
+            let r = runAsUser(cli, ["--accept-tos", "connect"], timeout: 20)
             Log.write(r.status == 0 ? "WARP 設定改過,已重新連線" : "WARP 重新連線失敗 — \(r.out.prefix(120))")
         }
     }

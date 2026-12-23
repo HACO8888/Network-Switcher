@@ -87,10 +87,7 @@ enum Relay {
     // 這些節點散在 28 個區域、47 個不相鄰的 /24,沒辦法用一兩條種子涵蓋。
     // 所以直接跟 tailscale 要它自己的 derp-map。
 
-    static var sshuttlePath: String? {
-        ["/opt/homebrew/bin/sshuttle", "/usr/local/bin/sshuttle"]
-            .first { FileManager.default.isExecutableFile(atPath: $0) }
-    }
+    static var sshuttlePath: String? { Tools.path("sshuttle.py") }
 
     static var tailscalePath: String? {
         ["/usr/local/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"]
@@ -104,7 +101,7 @@ enum Relay {
     /// 而其他台都好,最難查的那種。88 條 /32 對 pf 來說微不足道。
     static func derpRoutes() -> [String] {
         guard let ts = tailscalePath else { return [] }
-        let result = run(ts, ["debug", "derp-map"])
+        let result = runAsUser(ts, ["debug", "derp-map"])
         guard result.status == 0,
               let data = result.out.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -139,7 +136,7 @@ enum Relay {
     /// 偏偏 Tailscale 剛重開、最需要 DERP 的那一刻 derp-map 最常讀不到。
     static func derpAddresses() -> [String] {
         if let ts = tailscalePath {
-            let result = run(ts, ["debug", "derp-map"], timeout: 15)
+            let result = runAsUser(ts, ["debug", "derp-map"], timeout: 15)
             if result.status == 0, let fresh = parseDERPAddresses(result.out), !fresh.isEmpty {
                 let text = fresh.joined(separator: "\n") + "\n"
                 if (try? String(contentsOfFile: derpCachePath, encoding: .utf8)) != text {
@@ -188,7 +185,7 @@ enum Relay {
 
     private static func readTailscaleState() -> (state: String, warnings: Int) {
         guard let ts = tailscalePath else { return ("absent", 0) }
-        let result = run(ts, ["status", "--json"], timeout: 8)
+        let result = runAsUser(ts, ["status", "--json"], timeout: 8)
         guard result.status == 0,
               let data = result.out.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -380,11 +377,13 @@ enum Relay {
     /// 比對條件同時要求 sshuttle 的執行檔路徑與 `--firewall`,不是只認 "sshuttle"
     /// 這個字:任何命令列剛好提到它的無關行程都會被誤殺(終端機裡打過的指令、
     /// 這支程式自己的 log 檢視器都中招過)。
+    /// 舊版直接跑 Homebrew 的那份,升級之後可能還有它留下的行程要收。
+    private static let sshuttleLocations = ["\(Tools.dir)/sshuttle.py", "/opt/homebrew/bin/sshuttle", "/usr/local/bin/sshuttle"]
+
     private static func firewallChildren() -> [Int32] {
-        guard let sshuttle = sshuttlePath else { return [] }
         return run("/bin/ps", ["-ax", "-o", "pid=,command="]).out
             .split(separator: "\n")
-            .filter { $0.contains(sshuttle) && $0.contains("--firewall") }
+            .filter { line in Self.sshuttleLocations.contains { line.contains($0) } && line.contains("--firewall") }
             .compactMap { Int32($0.trimmingCharacters(in: .whitespaces)
                 .split(separator: " ").first ?? "") }
     }
@@ -564,7 +563,7 @@ enum Relay {
         guard !subnets.isEmpty else { return "路由表是空的,沒有東西需要跳板" }
 
         guard let sshuttle = sshuttlePath
-        else { return "找不到 sshuttle,請先執行 brew install sshuttle" }
+        else { return Tools.missing("sshuttle", "sshuttle") }
 
         // 先單獨試一次 SSH。
         //

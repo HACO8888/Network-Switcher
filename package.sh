@@ -22,7 +22,7 @@ rm -rf "$STAGING" "$DMG"
 mkdir -p "$STAGING/build" "$STAGING/server"
 cp -R "$APP" "$STAGING/build/"
 cp build/networkswitcher-helper build/networkswitcher-forwarder "$STAGING/build/"
-cp quick-install.sh install.sh uninstall.sh config.example.sh LICENSE README.md README.en.md "$STAGING/"
+cp quick-install.sh install.sh uninstall.sh protect-tools.sh config.example.sh LICENSE README.md README.en.md "$STAGING/"
 cp server/setup-relay.sh "$STAGING/server/"
 
 cat > "$STAGING/先讀我 READ ME.txt" <<'EOF'

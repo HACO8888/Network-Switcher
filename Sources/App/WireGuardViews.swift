@@ -224,7 +224,7 @@ struct WireGuardManagerView: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             if !store.toolsReady {
-                Banner(text: "缺少 WireGuard 工具,請在終端機執行:brew install wireguard-tools wireguard-go",
+                Banner(text: "缺少 WireGuard 工具。在終端機執行 brew install wireguard-tools wireguard-go,再重跑一次安裝程式",
                        kind: .warning)
             }
             if let problem = store.problem { Banner(text: problem) { store.problem = nil } }

@@ -29,10 +29,7 @@ enum CampusVPN {
     /// 不含任何帳密,只有「到什麼時候之前不要再試」。放磁碟是因為 helper 重啟不該讓暫停失效。
     private static let holdPath = "\(Relay.stateDir)/campus-vpn-hold.txt"
 
-    static var openconnectPath: String? {
-        ["/opt/homebrew/bin/openconnect", "/usr/local/bin/openconnect"]
-            .first { FileManager.default.isExecutableFile(atPath: $0) }
-    }
+    static var openconnectPath: String? { Tools.path("openconnect") }
 
     // MARK: - 狀態
 
@@ -141,7 +138,7 @@ enum CampusVPN {
               let c = credentials(user: json["user"] ?? "", password: json["password"] ?? "")
         else { return ["ok": false, "error": "帳號或密碼的格式不對"] }
         guard openconnectPath != nil else {
-            return ["ok": false, "error": "找不到 openconnect,請先執行 brew install openconnect"]
+            return ["ok": false, "error": Tools.missing("openconnect", "openconnect")]
         }
         guard !officialClientConnected() else {
             return ["ok": false, "error": "官方 GlobalProtect 正連著,同一個帳號不能兩邊同時連 —— 先把它斷開"]
@@ -403,6 +400,8 @@ enum CampusVPN {
         pid-file=\(pidPath)
         script=\(runDir)/route.sh
         csd-wrapper=\(runDir)/report.sh
+        no-system-trust
+        cafile=\(Tools.dir)/roots.pem
 
         """
     }

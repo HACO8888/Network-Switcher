@@ -23,14 +23,8 @@ enum WireGuard {
     /// /etc/resolver 底下我們寫的檔案第一行。沒有這行的檔案一律不碰 —— 可能是使用者自己的。
     static let resolverMarker = "# networkswitcher wg "
 
-    static var goPath: String? {
-        ["/opt/homebrew/bin/wireguard-go", "/usr/local/bin/wireguard-go"]
-            .first { FileManager.default.isExecutableFile(atPath: $0) }
-    }
-    static var wgPath: String? {
-        ["/opt/homebrew/bin/wg", "/usr/local/bin/wg"]
-            .first { FileManager.default.isExecutableFile(atPath: $0) }
-    }
+    static var goPath: String? { Tools.path("wireguard-go") }
+    static var wgPath: String? { Tools.path("wg") }
 
     /// 所有會動到隧道與路由的路徑共用。socket 執行緒(使用者按開關)與自檢執行緒
     /// (每分鐘對路由)同時改同一條隧道的路由,會互相把對方剛加的刪掉。
@@ -194,7 +188,7 @@ enum WireGuard {
         case .failure(let e): return "\(slug) 的設定檔有問題:\(e)"
         }
         guard let go = goPath, let wg = wgPath else {
-            return "找不到 wireguard-go 或 wg,請先執行 brew install wireguard-tools wireguard-go"
+            return Tools.missing("WireGuard 工具", "wireguard-tools wireguard-go")
         }
 
         if let iface = interface(of: slug) {

@@ -91,7 +91,7 @@ cd Network-Switcher
 **跳板**平常留在「自動」就好。**DNS** 選「牆外的世界」會用加密 DNS,「原始狀態」用網路自己給的。
 某個網站老是連不上?到「路由」把它加進**監看目標**,會當場測試並告訴你結果。
 
-**北科 VPN** 需要先執行 `brew install openconnect`。帳號密碼存在你的鑰匙圈;學校拒絕過的密碼不會再送第二次,
+**北科 VPN** 需要 `openconnect`:執行 `brew install openconnect`,再重跑一次安裝。帳號密碼存在你的鑰匙圈;學校拒絕過的密碼不會再送第二次,
 避免帳號被鎖。不是北科的學生可以在它的設定裡把這一列藏起來。
 
 > WARP 開著的時候跳板不會作用,流量都走 WARP。需要跳板就先把 WARP 關掉。
@@ -113,8 +113,8 @@ cd Network-Switcher
 
 - 改 DNS 與路由需要 root,所以有一支常駐的助手。它只接受固定的幾個指令,而且只對這台 Mac 的管理者開放。
 - 所有走跳板的流量都會經過你的主機。「智慧」與「自動」模式下只有路由清單上的那些。
-- 助手會以 root 執行 Homebrew 裝的 `sshuttle` 與 `wireguard-go`,而 Homebrew 的檔案你的帳號就能改寫。
-  不能接受的話,請不要在多人共用的 Mac 上使用。
+- 助手以 root 執行的工具(`sshuttle`、`wireguard-go`、`openconnect`),安裝時會複製一份到只有管理者改得動的地方,
+  不直接執行 Homebrew 的檔案。所以用 `brew upgrade` 更新工具之後,要重跑一次安裝才會生效。
 - `config.sh` 含你的主機位址,不會進版控。
 
 請遵守你所在網路的使用規範與當地法律。

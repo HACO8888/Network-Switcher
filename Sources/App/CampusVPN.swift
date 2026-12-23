@@ -177,7 +177,7 @@ final class CampusVPNStore {
     var isOn: Bool { wanted || state.phase == "on" || state.phase == "connecting" }
 
     var statusText: String {
-        if !state.ready { return "需要先安裝 openconnect" }
+        if !state.ready { return "還缺 openconnect,按齒輪看怎麼裝" }
         if user == nil { return "還沒設定帳號" }
         if rejected { return "帳號或密碼不對,請更新" }
         switch state.phase {
@@ -256,7 +256,7 @@ struct CampusVPNSettings: View {
             }
 
             if !store.state.ready {
-                Banner(text: "還缺一個工具,請在終端機執行:brew install openconnect", kind: .warning)
+                Banner(text: "還缺一個工具。在終端機執行 brew install openconnect,再重跑一次安裝程式", kind: .warning)
             }
             if store.rejected {
                 Banner(text: "學校不接受目前存的帳號密碼。連續錯 5 次會鎖住帳號,所以更新之前不會再試。", kind: .warning)

@@ -173,17 +173,9 @@ dohIP=$DOH_IP
 EOF
 chmod 600 "$STATE/upstream.conf"
 if [ -r "$KEY" ]; then echo "  ✓ 金鑰 $KEY"; else echo "  ⚠ 找不到 $KEY,跳板會連不上"; fi
-if command -v sshuttle >/dev/null; then
-	echo "  ✓ sshuttle $(sshuttle --version 2>/dev/null)"
-else
-	echo "  ⚠ 沒有 sshuttle,跳板功能不可用。裝法:brew install sshuttle"
-fi
-# helper 以 root 執行,PATH 裡沒有 Homebrew —— 所以照 helper 找的那兩個位置檢查,不靠 command -v。
-if [ -x /opt/homebrew/bin/wireguard-go ] || [ -x /usr/local/bin/wireguard-go ]; then
-	echo "  ✓ wireguard-go(可同時開多條 WireGuard)"
-else
-	echo "  ⚠ 沒有 wireguard-go,多條 WireGuard 不可用。裝法:brew install wireguard-tools wireguard-go"
-fi
+
+echo "→ 準備工具(複製到只有管理者改得動的地方)"
+./protect-tools.sh
 
 echo "→ 註冊背景服務"
 # loopback 別名要先於轉發器;轉發器有 KeepAlive,別名還沒好會自動重試。

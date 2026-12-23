@@ -126,7 +126,7 @@ Click the road sign icon in the menu bar.
 
 Leave the relay on 自動 (automatic) for everyday use.
 
-**北科 VPN** (Taipei Tech students) needs `brew install openconnect`. Your account is stored in your keychain, and a
+**北科 VPN** (Taipei Tech students) needs `openconnect`: run `brew install openconnect`, then run the installer again. Your account is stored in your keychain, and a
 password the school rejects is never sent twice, so your account won't get locked. You can hide the row in its settings.
 
 > The relay has no effect while WARP is on, because traffic goes through WARP. Turn WARP off to use the relay.
@@ -148,7 +148,7 @@ To uninstall, run `sudo ./uninstall.sh`.
 
 - Changing DNS and routes needs root, so a background helper runs as root. It accepts a fixed set of commands, and only from administrators of this Mac.
 - Relayed traffic passes through your server. In automatic and 智慧 mode, that is only what's on the route list.
-- The helper runs Homebrew's `sshuttle` and `wireguard-go` as root, and your user account can modify Homebrew's files. If that's not acceptable to you, don't use this on a shared Mac.
+- Tools that run as root (`sshuttle`, `wireguard-go`, `openconnect`) are copied at install time to a place only an administrator can change, instead of being run from Homebrew. After `brew upgrade`, run the installer again to pick up new versions.
 - `config.sh` contains your server's address and is ignored by git.
 
 Follow the rules of the network you're on and the laws that apply to you.
