@@ -15,7 +15,7 @@
 | CPU / RAM | 1 vCPU / 512 MB 跑得動 |
 | 軟體 | **SSH + python3**,就這樣 |
 | 網路 | 位置比規格重要 —— 越近延遲越低 |
-| 埠 | 只用 22(或你自訂的 SSH 埠) |
+| 埠 | 只用 22。自訂埠要寫在 root 的 `~/.ssh/config` |
 
 不需要安裝 sshuttle、不需要 root 常駐程式、不需要開任何額外的埠。
 sshuttle 會把伺服器端的程式碼**臨時送過去**,用遠端的 python3 執行,連線結束就沒了。
@@ -40,14 +40,21 @@ sshuttle 會把伺服器端的程式碼**臨時送過去**,用遠端的 python3 
 開好機器、拿到 IP 之後,在**你的 Mac** 上跑:
 
 ```sh
-ssh root@你的主機IP 'bash -s' < server/setup-relay.sh "$(cat ~/.ssh/id_ed25519.pub)"
+./quick-install.sh root@你的主機IP
 ```
 
-這支腳本會:
+它會順便把 Mac 這邊也裝好;只想設定主機的話加 `--relay-only`。
+主機上實際執行的是 `server/setup-relay.sh`,要單獨跑:
+
+```sh
+ssh root@你的主機IP bash -s -- "$(cat ~/.ssh/id_ed25519.pub)" < server/setup-relay.sh
+```
+
+它會:
 
 1. 確認(必要時安裝)`python3`
 2. 把你的公鑰加進 `authorized_keys`
-3. 關掉密碼登入 —— **只在金鑰確定可用之後才關**,順序反過來會把你自己鎖在門外
+3. 關掉密碼登入。`quick-install.sh` 會先實際用金鑰登入一次,成功才問你要不要關;單獨跑時只確認公鑰格式有效
 4. 設定 `ClientAliveInterval`,免得閒置的 sshuttle 連線被中間設備靜默斷掉
    (症狀是跳板「用一用就掉」)
 5. 確認這台連得到外面

@@ -55,7 +55,7 @@ Tunnel interface is utun15          ← 是第一條的
 
 ### 3. 路由重疊
 
-`gw-mgmt-site1`(tailnet 的 subnet router)與 SITE1 MGMT 的 AllowedIPs 完全相同。
+`gw-site1`(tailnet 的 subnet router)與 SITE1 MGMT 的 AllowedIPs 完全相同。
 兩條都通時沒差;任一邊的資料平面死掉(WARP、被擋的網路),`10.20.x` 會被導進死掉的那一邊。
 
 ## 硬限制(沿用,不可違反)

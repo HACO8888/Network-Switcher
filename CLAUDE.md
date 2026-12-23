@@ -10,6 +10,7 @@
 - **安裝要 `sudo ./install.sh`,而且需要密碼。** agent 跑不了,要請使用者自己執行。
   **改了 `Sources/Helper/` 或 `Sources/Forwarder/` 就一定要重裝才會生效** ——
   跑著的是 `/usr/local/libexec/` 底下那份,不是 `build/`。
+- README 給使用者看(中英各一份,要一起改),設計筆記在 `docs/internals.md`。
 - 驗證用 `./scripts/verify-split.sh`,它會一次檢查跳板、WARP 排除清單、Tailscale 與分流。
 - **簽章是自動的,不要手動 codesign。** `build.sh` 與 `package.sh` 會偵測
   Developer ID Application 憑證:有就用它簽(含 hardened runtime 與時間戳),
@@ -22,7 +23,7 @@
 - **不要把 WARP 自己要用的東西加進跳板的監看清單或路由。**
   WARP 的 DoH 解析器是 `cloudflare-dns.com`;把它的位址導進 SSH 隧道會讓 WARP
   卡在 `Connectivity check failed due to DNS Lookup Failed` 永遠連不上。
-  詳見 README 的「不要把 WARP 的解析器導進跳板」。
+  詳見 `docs/internals.md` 的「不要把 WARP 的解析器導進跳板」。
 - **不要用預設路由去偵測「這個網路擋不擋 Tailscale」。** `tailscaled` 會繞過其他 VPN
   直接走實體介面,而 WARP 連著時預設路由是 utun —— 量錯路會得到相反的結論。
   對照組走預設路由、探測綁實體介面,兩者不能互換。

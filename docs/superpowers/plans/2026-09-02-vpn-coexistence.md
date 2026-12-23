@@ -1080,13 +1080,13 @@ Expected(WARP 連線、OFFICE 2 連線):WireGuard 一節全綠;WARP 一節全綠
 ```sh
 scutil --nc start "Full Tunnel"; sleep 8
 scutil --dns | sed -n '/resolver #1$/,/resolver #2/p'
-networksetup -getdnsservers Wi-Fi; networksetup -getdnsservers Full Tunnel
+networksetup -getdnsservers Wi-Fi; networksetup -getdnsservers "Full Tunnel"
 sleep 65; tail -5 /var/log/networkswitcher-helper.log
 scutil --nc stop "Full Tunnel"
 ```
 
-- 若 log 出現 `已把「牆外的世界」套到 Full Tunnel` 或 `清掉 Wi-Fi 上的舊設定` → 重現了。修法:`NetworkService.viaDynamicStore()` 在 `PrimaryInterface` 以 `utun` 開頭時,改列舉 `SCNetworkSetCopyServices`,取第一個 BSD 名不以 `utun` 開頭、且 `State:/Network/Interface/<bsd>/IPv4` 有 `Addresses` 的服務名;找不到就回 nil(讀不到就不動)。寫成新 task 加進本計畫,含測試。
-- 若什麼都沒發生(Wi-Fi 仍是 127.0.0.2、Full Tunnel 沒被寫)→ 在規格第 4 節補一句「2026-09-xx 測過,沒事」,commit。
+- 若 log 出現 `已把「牆外的世界」套到 "Full Tunnel"` 或 `清掉 Wi-Fi 上的舊設定` → 重現了。修法:`NetworkService.viaDynamicStore()` 在 `PrimaryInterface` 以 `utun` 開頭時,改列舉 `SCNetworkSetCopyServices`,取第一個 BSD 名不以 `utun` 開頭、且 `State:/Network/Interface/<bsd>/IPv4` 有 `Addresses` 的服務名;找不到就回 nil(讀不到就不動)。寫成新 task 加進本計畫,含測試。
+- 若什麼都沒發生(Wi-Fi 仍是 127.0.0.2、"Full Tunnel" 沒被寫)→ 在規格第 4 節補一句「2026-09-xx 測過,沒事」,commit。
 
 - [ ] **Step 6: 離線不重啟**
 

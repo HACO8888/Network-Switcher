@@ -27,7 +27,7 @@ import dns.rdatatype
 LISTEN = ("127.0.0.1", 8080)
 
 RESOLVERS = [
-    {"key": "haco", "label": "dns.example.com", "note": "本機解析器", "ip": "127.0.0.1"},
+    {"key": "local", "label": "dns.example.com", "note": "本機解析器", "ip": "127.0.0.1"},
     {"key": "cloudflare", "label": "Cloudflare", "note": "1.1.1.1", "ip": "1.1.1.1"},
     {"key": "google", "label": "Google", "note": "8.8.8.8", "ip": "8.8.8.8"},
 ]
@@ -37,7 +37,7 @@ TYPES = ["A", "AAAA", "CNAME", "MX", "TXT", "NS", "SOA", "CAA", "PTR", "SRV"]
 NAME_RE = re.compile(r"^(?=.{1,253}$)(?!-)[A-Za-z0-9_-]{1,63}(?<!-)(\.(?!-)[A-Za-z0-9_-]{1,63}(?<!-))*\.?$")
 
 ADGUARD_URL = "http://127.0.0.1:3001/control/cache_clear"
-ADGUARD_USER = os.environ.get("ADGUARD_USER", "haco")
+ADGUARD_USER = os.environ.get("ADGUARD_USER", "admin")
 ADGUARD_PASS = os.environ.get("ADGUARD_PASS", "")
 
 CF_PURGE = "https://1.1.1.1/api/v1/purge"
