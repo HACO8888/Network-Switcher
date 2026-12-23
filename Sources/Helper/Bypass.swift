@@ -164,28 +164,58 @@ enum Bypass {
         return run("/usr/bin/nc", args, timeout: 12).status == 0
     }
 
+    /// 在跳板主機上跑的量測。只用 python3 的標準模組:sshuttle 本來就需要它,所以一定有。
+    ///
+    /// 原本是拼 `curl` 與 `bash -c '</dev/tcp/…'`。Alpine、容器、NAS 常常兩個都沒有,
+    /// 那時每個目標都回「不通」,自動繞道從此不會選跳板 —— 而且沒有任何錯誤訊息。
+    ///
+    /// 有 ssl 模組就握完 TLS(帶 SNI、不驗憑證,跟本機那邊用 `curl -k` 量的是同一件事);
+    /// 沒有的話(精簡版 python)退而求其次只看 TCP 連不連得上。
+    static let remoteProbe = """
+        import socket, sys, threading
+        try:
+            import ssl
+        except ImportError:
+            ssl = None
+        def probe(i, host, port, tls):
+            ok = 0
+            try:
+                s = socket.create_connection((host, int(port)), 6)
+                s.settimeout(6)
+                if tls == "1" and ssl:
+                    c = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                    c.check_hostname = False
+                    c.verify_mode = ssl.CERT_NONE
+                    s = c.wrap_socket(s, server_hostname=host)
+                s.close()
+                ok = 1
+            except Exception:
+                pass
+            sys.stdout.write("R %d %d\\n" % (i, ok))
+            sys.stdout.flush()
+        jobs = [threading.Thread(target=probe, args=[i] + a.rsplit(",", 2)) for i, a in enumerate(sys.argv[1:])]
+        for j in jobs: j.start()
+        for j in jobs: j.join()
+
+        """
+
     /// 在跳板主機上量一批目標,一條 SSH 連線、平行跑。
     ///
     /// 回傳 key → 通不通;SSH 本身失敗回空字典(= 沒量到,不是「都不通」)。
-    /// host 已經過 BypassTarget.parse 的嚴格格式檢查,才敢拼進遠端 shell。
+    /// host 已經過 BypassTarget.parse 的嚴格格式檢查,才敢放進遠端的指令列。
     private static func probeRelay(_ targets: [BypassTarget]) -> [String: Bool] {
         guard !targets.isEmpty, !Relay.sshTarget.isEmpty else { return [:] }
-        var lines: [String] = []
-        for (i, t) in targets.enumerated() {
-            let check = t.usesTLS
-                ? "curl -sk -o /dev/null -m 6 https://\(t.host):\(t.port)/"
-                : "timeout 6 bash -c '</dev/tcp/\(t.host)/\(t.port)' 2>/dev/null"
-            lines.append("( \(check) && echo R \(i) 1 || echo R \(i) 0 ) &")
-        }
-        lines.append("wait")
-        var args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=accept-new"]
-        if let key = Relay.sshKey { args += ["-i", key] }
-        args += [Relay.sshTarget, lines.joined(separator: "\n")]
-        let r = run("/usr/bin/ssh", args, timeout: 40)
+        let list = targets.map { "\($0.host),\($0.port),\($0.usesTLS ? 1 : 0)" }
+        let r = run("/usr/bin/ssh", Relay.sshOptions + [Relay.sshTarget, "python3", "-"] + list,
+                    timeout: 40, input: remoteProbe)
+        return parseProbe(r.out, targets)
+    }
+
+    static func parseProbe(_ output: String, _ targets: [BypassTarget]) -> [String: Bool] {
         var out: [String: Bool] = [:]
-        for line in r.out.split(separator: "\n") {
+        for line in output.split(whereSeparator: \.isNewline) {
             let p = line.split(separator: " ")
-            guard p.count == 3, p[0] == "R", let i = Int(p[1]), i < targets.count else { continue }
+            guard p.count == 3, p[0] == "R", let i = Int(p[1]), targets.indices.contains(i) else { continue }
             out[targets[i].key] = p[2] == "1"
         }
         return out

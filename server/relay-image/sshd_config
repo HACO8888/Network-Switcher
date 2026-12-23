@@ -1,0 +1,17 @@
+# 只准 relay 用金鑰登入。sshuttle 是在 SSH 裡面跑一支 python3,
+# 不需要任何一種 SSH 轉發,所以全部關掉。
+HostKey /data/ssh_host_ed25519_key
+AuthorizedKeysFile /data/authorized_keys
+AllowUsers relay
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AllowTcpForwarding no
+AllowStreamLocalForwarding no
+AllowAgentForwarding no
+X11Forwarding no
+PermitTunnel no
+ClientAliveInterval 30
+ClientAliveCountMax 6
+MaxAuthTries 3
+LoginGraceTime 30

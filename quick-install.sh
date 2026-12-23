@@ -162,8 +162,12 @@ if [ -z "$RELAY_HOST" ]; then
 fi
 case "$RELAY_HOST" in *@*) ;; ?*) RELAY_HOST="root@$RELAY_HOST" ;; esac
 # 跟 helper 的 Upstream.validate 同一條規則:這個值會變成 root 執行的 ssh 參數。
-[[ "$RELAY_HOST" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*@[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] ||
-	die "跳板主機要寫成 使用者@位址,例如 root@203.0.113.10"
+[[ "$RELAY_HOST" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*@[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?$ ]] ||
+	die "跳板主機要寫成 使用者@位址 或 使用者@位址:埠,例如 root@203.0.113.10"
+# ssh 不認得「主機:埠」,要拆開用 -p。
+SSH_TARGET="${RELAY_HOST%:*}"
+SSH_PORT=22
+case "$RELAY_HOST" in *:*) SSH_PORT="${RELAY_HOST##*:}" ;; esac
 [[ "$RELAY_KEY" =~ ^/[^[:space:]\"\'\`\$\\]+$ ]] || die "金鑰要寫完整路徑,不能含空白或引號:$RELAY_KEY"
 
 if [ ! -f "$RELAY_KEY" ]; then
@@ -180,11 +184,11 @@ log_success "金鑰 ${_CLI_BLUE}$RELAY_KEY${_CLI_NC}"
 
 key_login() { # 只准用這把金鑰登入,成功才算數
 	ssh -n -i "$RELAY_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10 \
-		-o ControlPath=none -o StrictHostKeyChecking=accept-new "$RELAY_HOST" "${1:-true}" 2>/dev/null
+		-o ControlPath=none -o StrictHostKeyChecking=accept-new -p "$SSH_PORT" "$SSH_TARGET" "${1:-true}" 2>/dev/null
 }
 remote_setup() { # 其餘參數交給 setup-relay.sh;公鑰裡的空白會被遠端 shell 拆開,那支會接回來
 	ssh -i "$RELAY_KEY" -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new \
-		"$RELAY_HOST" bash -s -- "$@" < server/setup-relay.sh
+		-p "$SSH_PORT" "$SSH_TARGET" sh -s -- "$@" < server/setup-relay.sh
 }
 
 if key_login; then
@@ -205,7 +209,7 @@ log_success "主機上有 python3"
 
 # 到這裡金鑰登入已經實際驗證過,關掉密碼才不會把人鎖在門外。
 if [ "$(key_login 'id -u')" = 0 ]; then
-	if key_login 'test -f /etc/ssh/sshd_config.d/99-network-switcher.conf'; then
+	if key_login 'grep -rqs "Network Switcher" /etc/ssh/sshd_config /etc/ssh/sshd_config.d'; then
 		log_success "SSH 已經收緊過"
 	elif [ "$ASSUME_YES" = 1 ]; then
 		# --yes 是「用預設值」,不是「同意更動主機的登入方式」。

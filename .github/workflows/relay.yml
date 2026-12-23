@@ -1,0 +1,100 @@
+# 跳板容器與 Windows 安裝:建置、實測、發佈。
+#
+# 測試一定在發佈之前。Windows 那段是在真的 Windows 上跑安裝腳本再從外面連進去 ——
+# 這個專案的開發機是 Mac,沒有別的地方會測到它。
+name: relay
+
+on:
+  push:
+    branches: [main, 'relay-*']
+    paths: [server/**, .github/workflows/relay.yml]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rootfs:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix: { arch: [amd64, arm64] }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Build
+        run: |
+          docker buildx build --platform linux/${{ matrix.arch }} --load -t relay server/relay-image
+          docker create --name relay --platform linux/${{ matrix.arch }} relay
+          docker export relay | gzip -9 > relay-rootfs-${{ matrix.arch }}.tar.gz
+          sha256sum relay-rootfs-${{ matrix.arch }}.tar.gz > relay-rootfs-${{ matrix.arch }}.tar.gz.sha256
+      - uses: actions/upload-artifact@v4
+        with: { name: 'relay-rootfs-${{ matrix.arch }}', path: 'relay-rootfs-*' }
+
+  windows:
+    needs: rootfs
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: relay-rootfs-amd64 }
+      - name: Install, connect, reinstall, remove
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          function Check($what, $ok) { if ($ok) { "PASS $what" } else { "FAIL $what"; exit 1 } }
+          & cmd /c 'ssh-keygen -q -t ed25519 -N "" -C "test key" -f key'
+          $pub = Get-Content key.pub -Raw
+          $args_ = @('-ExecutionPolicy', 'Bypass', '-File', 'server\relay-windows.ps1', '-RootFs', "$PWD\relay-rootfs-amd64.tar.gz")
+          $ssh = @('-i', 'key', '-p', '2222', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', "UserKnownHostsFile=$PWD\known", 'relay@127.0.0.1')
+
+          & powershell @args_ -PublicKey 'ssh-ed25519' ; Check 'bad key refused' ($LASTEXITCODE -ne 0)
+          & powershell @args_ -PublicKey $pub ; Check 'install' ($LASTEXITCODE -eq 0)
+          # 程式碼走 stdin:PowerShell 5 傳給外部指令的引號會被吃掉。
+          $o = "import socket`nsocket.create_connection(('1.1.1.1', 443), 8)`nprint(6 * 7)" | & ssh @ssh python3 - ; Check 'key login, python and egress' ("$o" -match '42')
+          $o = & ssh @ssh 'ls /mnt/c 2>&1; id -un' ; Check 'cannot see Windows files' ("$o" -match 'relay' -and "$o" -notmatch 'Windows')
+          & cmd /c 'ssh -p 2222 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o IdentityFile=none relay@127.0.0.1 true 2>NUL' ; Check 'no key, no entry' ($LASTEXITCODE -ne 0)
+          & powershell @args_ -PublicKey $pub ; Check 'reinstall' ($LASTEXITCODE -eq 0)
+          $o = & ssh @ssh 'echo same' ; Check 'host key survives a reinstall' ("$o" -match 'same')
+          & powershell -ExecutionPolicy Bypass -File server\relay-windows.ps1 -Remove ; Check 'remove' ($LASTEXITCODE -eq 0)
+          Check 'nothing left behind' (-not (Get-ScheduledTask NetworkSwitcherRelay -ErrorAction SilentlyContinue) -and -not (netsh interface portproxy show v4tov4 | Select-String 2222) -and -not (Test-Path "$env:ProgramData\NetworkSwitcherRelay"))
+          exit 0
+
+  image:
+    if: github.ref_name == 'main' || github.ref_type == 'tag'
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions: { contents: read, packages: write }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with: { registry: ghcr.io, username: '${{ github.actor }}', password: '${{ secrets.GITHUB_TOKEN }}' }
+      - uses: docker/build-push-action@v6
+        with:
+          context: server/relay-image
+          platforms: linux/amd64,linux/arm64,linux/arm/v7,linux/386
+          push: true
+          tags: |
+            ghcr.io/haco8888/network-switcher-relay:latest
+            ghcr.io/haco8888/network-switcher-relay:${{ github.ref_type == 'tag' && github.ref_name || 'edge' }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.description=Key-only SSH relay for Network Switcher
+            org.opencontainers.image.licenses=MIT
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { pattern: 'relay-rootfs-*', merge-multiple: true }
+      - name: Attach to the release
+        env: { GH_TOKEN: '${{ github.token }}', GH_REPO: '${{ github.repository }}' }
+        run: |
+          for i in $(seq 30); do gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 && break; sleep 20; done
+          gh release upload "$GITHUB_REF_NAME" relay-rootfs-* --clobber

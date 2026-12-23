@@ -232,7 +232,19 @@ enum Relay {
 
     /// 沒設定就是空字串,不給預設值 —— 塞一個猜的位址進去,失敗訊息會變成
     /// 「連不上某台你沒聽過的主機」,而真正的問題是 relay.conf 還沒產生。
-    static var sshTarget: String { config()["host"] ?? "" }
+    static var sshTarget: String { splitTarget(config()["host"] ?? "").target }
+
+    /// `root@1.2.3.4:2222` → (`root@1.2.3.4`, 2222)。沒寫埠就是 nil(用 ssh 的預設)。
+    ///
+    /// 埠一律經由 sshOptions 的 `-p` 帶出去,sshTarget 不含埠 —— 它會直接當成 ssh 的參數,
+    /// 而 ssh 不認得 `主機:埠` 這種寫法。
+    static func splitTarget(_ raw: String) -> (target: String, port: Int?) {
+        let text = raw.trimmingCharacters(in: .whitespaces)
+        guard let colon = text.lastIndex(of: ":"), text.filter({ $0 == ":" }).count == 1,
+              let port = Int(text[text.index(after: colon)...]), (1...65535).contains(port)
+        else { return (text, nil) }
+        return (String(text[..<colon]), port)
+    }
     static var sshKey: String? { config()["key"] }
     /// 跳板主機自己的位址必須排除,否則 SSH 連線會被自己導進去。
     static var relayHostIP: String {
@@ -412,6 +424,7 @@ enum Relay {
     static var sshOptions: [String] {
         var o = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=accept-new",
                  "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]
+        if let port = splitTarget(config()["host"] ?? "").port { o += ["-p", String(port)] }
         if let key = sshKey, !key.isEmpty { o += ["-i", key] }
         return o
     }

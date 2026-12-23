@@ -507,6 +507,15 @@ do {
     check("SYN refused x3 → refused candidate", last?.reason == .refused)
 }
 
+print("Remote probe")
+do {
+    // 真的跑一次那段 python:沒人聽的埠要回不通,而且每個目標都要有答案。
+    let targets = [BypassTarget(host: "127.0.0.1", port: 1), BypassTarget(host: "no-such-host.invalid", port: 443)]
+    let r = run("/usr/bin/python3", ["-", "127.0.0.1,1,0", "no-such-host.invalid,443,1"], timeout: 20, input: Bypass.remoteProbe)
+    check("every target gets an answer", Bypass.parseProbe(r.out, targets) == ["127.0.0.1:1": false, "no-such-host.invalid": false])
+    check("garbage and out-of-range lines ignored", Bypass.parseProbe("Warning: x\nR 9 1\nR 0 1\n", targets) == ["127.0.0.1:1": true])
+}
+
 print("Bypass addresses")
 check("new addresses go first, old ones kept", Bypass.mergeAddresses(old: ["a", "b"], fresh: ["c", "a"]) == ["c", "a", "b"])
 check("nothing new leaves order untouched", Bypass.mergeAddresses(old: ["a", "b"], fresh: ["b"]) == ["a", "b"])
@@ -589,6 +598,10 @@ do {
     check("ssh option as host rejected", bad { $0.relayHost = "-oProxyCommand=touch /tmp/x@y" })
     check("option smuggled through key rejected", bad { $0.relayKey = "/k -oProxyCommand=id" })
     check("newline rejected", bad { $0.dohHost = "a.example\n1.2.3.4 bank.example" })
+    check("custom ssh port accepted", !bad { $0.relayHost = "relay@192.0.2.1:2222" })
+    check("bad port rejected", bad { $0.relayHost = "relay@192.0.2.1:99999" } && bad { $0.relayHost = "relay@192.0.2.1:22 -oX" })
+    check("port split off", Relay.splitTarget("relay@192.0.2.1:2222") == ("relay@192.0.2.1", 2222))
+    check("no port", Relay.splitTarget("relay@192.0.2.1") == ("relay@192.0.2.1", nil))
     check("plain http rejected", bad { $0.dohURL = "http://dns.example.com/q" })
     check("bad ip rejected", bad { $0.dohIP = "999.1.1.1" })
 

@@ -1,0 +1,2 @@
+# PowerShell 5 沒有 BOM 就會用系統編碼讀,中文會變亂碼、甚至語法錯誤。
+*.ps1 text eol=crlf

@@ -104,8 +104,9 @@ enum Upstream {
             v.range(of: pattern, options: .regularExpression) != nil
         }
         let host = #"[A-Za-z0-9]([A-Za-z0-9.\-]*[A-Za-z0-9])?"#
-        guard s.relayHost.isEmpty || matches(s.relayHost, "^[A-Za-z0-9_][A-Za-z0-9_.\\-]*@\(host)$") else {
-            return "跳板主機要寫成 使用者@位址,例如 root@1.2.3.4"
+        let relay = Relay.splitTarget(s.relayHost).target
+        guard s.relayHost.isEmpty || matches(relay, "^[A-Za-z0-9_][A-Za-z0-9_.\\-]*@\(host)$") else {
+            return "跳板主機要寫成 使用者@位址 或 使用者@位址:埠,例如 root@1.2.3.4"
         }
         guard s.relayKey.isEmpty || matches(s.relayKey, #"^/[^\s"'\\`$]+$"#) else {
             return "金鑰要寫完整路徑(以 / 開頭),不能含空白或引號"
