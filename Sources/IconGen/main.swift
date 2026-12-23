@@ -1,5 +1,5 @@
 // 圖示產生器:build/AppIcon.iconset/* — App 圖示各尺寸,交給 iconutil 打包成 .icns。
-// 選單列的圖示在 Sources/App/TunnelIcon.swift,同一個造型。
+// 選單列的圖示在 Sources/App/RouteIcon.swift,同一個造型。
 //
 // 全部用 CoreGraphics 畫,不依賴任何素材檔。
 
@@ -17,9 +17,9 @@ func rgb(_ hex: Int) -> CGColor {
             blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
 }
 
-let backdrop = [rgb(0x3D6BFF), rgb(0x1A2FC4)]                       // 山體:鈷藍
-let rings = [rgb(0x1626A0), rgb(0x101B78), rgb(0x0A1152)]           // 洞壁:越深越暗
-let glow = [rgb(0xFFFFFF), rgb(0xBFE3FF)]                           // 盡頭的光
+let backdrop = [rgb(0x4C7DFF), rgb(0x1B34D6)]   // 底:鈷藍
+let sign = [rgb(0xFFFFFF), rgb(0xDCE7FF)]       // 牌面
+let arrow = [rgb(0x2F5BFF), rgb(0x1629B8)]      // 箭頭
 
 // MARK: - 工具
 
@@ -49,21 +49,9 @@ func squirclePath(in rect: CGRect) -> CGPath {
     return CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
 }
 
-// MARK: - 主形狀:隧道
+// MARK: - 主形狀:路牌
 //
-// 一層一層往內縮、越來越暗的洞壁,盡頭是亮的,路從亮處鋪出來。
-// 「從這頭進去、從牆外出來」是整個專案的核心動作,拿來當識別。
-
-func archPath(_ r: CGRect) -> CGPath {
-    let p = CGMutablePath(), radius = r.width / 2
-    p.move(to: CGPoint(x: r.minX, y: r.minY))
-    p.addLine(to: CGPoint(x: r.minX, y: r.maxY - radius))
-    p.addArc(center: CGPoint(x: r.midX, y: r.maxY - radius), radius: radius,
-             startAngle: .pi, endAngle: 0, clockwise: true)
-    p.addLine(to: CGPoint(x: r.maxX, y: r.minY))
-    p.closeSubpath()
-    return p
-}
+// 一塊指示轉彎的路牌:「前面不通,往這邊走」正是整個專案在做的事。
 
 func fill(_ ctx: CGContext, _ path: CGPath, _ colors: [CGColor], from: CGPoint, to: CGPoint) {
     ctx.saveGState()
@@ -74,6 +62,32 @@ func fill(_ ctx: CGContext, _ path: CGPath, _ colors: [CGColor], from: CGPoint, 
     ctx.restoreGState()
 }
 
+/// 圓角菱形,中心在原點。
+func diamond(_ side: CGFloat) -> CGPath {
+    var turn = CGAffineTransform(rotationAngle: .pi / 4)
+    return CGPath(roundedRect: CGRect(x: -side / 2, y: -side / 2, width: side, height: side),
+                  cornerWidth: side * 0.2, cornerHeight: side * 0.2, transform: &turn)
+}
+
+/// 往右轉的箭頭:桿子帶圓角轉彎,尖端圓潤。`u` 是牌面邊長。
+func turnArrow(_ u: CGFloat) -> CGPath {
+    let stem = CGMutablePath()
+    stem.move(to: CGPoint(x: -u * 0.21, y: -u * 0.27))
+    stem.addArc(tangent1End: CGPoint(x: -u * 0.21, y: u * 0.10), tangent2End: CGPoint(x: u * 0.14, y: u * 0.10),
+                radius: u * 0.13)
+    stem.addLine(to: CGPoint(x: u * 0.14, y: u * 0.10))
+    let shape = CGMutablePath()
+    shape.addPath(stem.copy(strokingWithWidth: u * 0.145, lineCap: .round, lineJoin: .round, miterLimit: 4))
+    let head = CGMutablePath()
+    head.move(to: CGPoint(x: u * 0.12, y: u * 0.29))
+    head.addLine(to: CGPoint(x: u * 0.35, y: u * 0.10))
+    head.addLine(to: CGPoint(x: u * 0.12, y: -u * 0.09))
+    head.closeSubpath()
+    shape.addPath(head)
+    shape.addPath(head.copy(strokingWithWidth: u * 0.05, lineCap: .round, lineJoin: .round, miterLimit: 4))
+    return shape
+}
+
 func renderAppIcon(_ size: Int) -> CGImage {
     let s = CGFloat(size)
     let ctx = makeContext(size)
@@ -81,47 +95,31 @@ func renderAppIcon(_ size: Int) -> CGImage {
     // Apple 的圖示格線:內容佔畫布約 80%,四周留白給系統陰影。
     let inset = s * 0.098
     let body = CGRect(x: inset, y: inset, width: s - inset * 2, height: s - inset * 2)
-    let w = body.width
-    let plate = squirclePath(in: body)
-    fill(ctx, plate, backdrop, from: CGPoint(x: 0, y: body.maxY), to: CGPoint(x: 0, y: body.minY))
+    fill(ctx, squirclePath(in: body), backdrop, from: CGPoint(x: 0, y: body.maxY), to: CGPoint(x: 0, y: body.minY))
 
+    ctx.translateBy(x: body.midX, y: body.midY)
+    // 小尺寸的牌子要大一點,箭頭才有足夠的像素。
+    let side = body.width * (size <= 32 ? 0.60 : 0.54)
+    let plate = diamond(side)
     ctx.saveGState()
+    ctx.setShadow(offset: CGSize(width: 0, height: -s * 0.012), blur: s * 0.05,
+                  color: rgb(0x0A1466).copy(alpha: 0.55))
     ctx.addPath(plate)
-    ctx.clip()
-    ctx.translateBy(x: body.midX, y: body.minY)
-
-    // 洞壁。小尺寸只留一層:16px 裡擠三層就是一團灰。
-    let widths: [CGFloat] = size < 64 ? [0.74] : [0.78, 0.64, 0.51]
-    let floor = w * 0.17
-    for (i, k) in widths.enumerated() {
-        let width = w * k
-        ctx.addPath(archPath(CGRect(x: -width / 2, y: floor, width: width, height: width * 0.90)))
-        ctx.setFillColor(size < 64 ? rings[2] : rings[i])
-        ctx.fillPath()
-    }
-
-    // 盡頭的光。
-    let mouth = w * (size < 64 ? 0.42 : 0.37)
-    let opening = CGRect(x: -mouth / 2, y: floor, width: mouth, height: mouth * 1.02)
-    ctx.saveGState()
-    if size >= 64 {
-        ctx.setShadow(offset: .zero, blur: w * 0.09, color: rgb(0x6FB6FF))
-    }
-    ctx.addPath(archPath(opening))
-    ctx.setFillColor(glow[1])
+    ctx.setFillColor(sign[1])
     ctx.fillPath()
     ctx.restoreGState()
-    fill(ctx, archPath(opening), glow, from: CGPoint(x: 0, y: opening.maxY), to: CGPoint(x: 0, y: opening.minY))
-
-    // 路:從洞口往前鋪開。
-    let road = CGMutablePath()
-    road.move(to: CGPoint(x: -mouth / 2, y: floor))
-    road.addLine(to: CGPoint(x: mouth / 2, y: floor))
-    road.addLine(to: CGPoint(x: w * 0.40, y: 0))
-    road.addLine(to: CGPoint(x: -w * 0.40, y: 0))
-    road.closeSubpath()
-    fill(ctx, road, [glow[1], rgb(0x7DB4FF)], from: CGPoint(x: 0, y: floor), to: .zero)
-    ctx.restoreGState()
+    let reach = side * 0.7
+    fill(ctx, plate, sign, from: CGPoint(x: 0, y: reach), to: CGPoint(x: 0, y: -reach))
+    // 牌子內側的邊線,真的路牌都有;太小的尺寸畫了只會糊。
+    if size >= 128 {
+        ctx.addPath(diamond(side * 0.9))
+        ctx.setStrokeColor(rgb(0x2F5BFF).copy(alpha: 0.30)!)
+        ctx.setLineWidth(side * 0.018)
+        ctx.strokePath()
+    }
+    // 箭頭整體的重心偏左下,往右上推一點才會看起來置中。
+    ctx.translateBy(x: -side * 0.035, y: side * 0.035)
+    fill(ctx, turnArrow(side * 0.84), arrow, from: CGPoint(x: 0, y: side * 0.3), to: CGPoint(x: 0, y: -side * 0.3))
     return ctx.makeImage()!
 }
 

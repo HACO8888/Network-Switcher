@@ -237,7 +237,7 @@ sudo ./install.sh || die "安裝沒有完成"
 echo ""
 print_divider
 echo ""
-log_success "裝好了,選單列右側會出現隧道圖示"
+log_success "裝好了,選單列右側會出現路牌圖示"
 echo -e "  跳板主機:  ${_CLI_CYAN}$RELAY_HOST${_CLI_NC}"
 echo -e "  設定檔:    ${_CLI_BLUE}$PWD/config.sh${_CLI_NC} ${_CLI_GRAY}(改完重跑 sudo ./install.sh)${_CLI_NC}"
 echo -e "  移除:      ${_CLI_GRAY}sudo ./uninstall.sh${_CLI_NC}"

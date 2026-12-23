@@ -17,8 +17,8 @@ struct Choice: Identifiable, Hashable {
     let label: String
     let symbol: String
     let detail: String
-    /// 有的話取代 symbol。跳板的三級用跟選單列一樣的隧道,才對得起來。
-    var icon: TunnelIcon?
+    /// 有的話取代 symbol。跳板的三級用跟選單列一樣的路牌,才對得起來。
+    var icon: RouteIcon?
 
     var image: Image { icon.map { Image(nsImage: $0.image(16)) } ?? Image(systemName: symbol) }
 }

@@ -69,15 +69,15 @@ To do it by hand, run `cp config.example.sh config.sh`, fill it in, then run `./
 
 ## Usage
 
-Click the tunnel icon in the menu bar.
+Click the road sign icon in the menu bar.
 
 | Icon | Meaning |
 |---|---|
-| Empty tunnel | Everything is direct |
-| Tunnel lit inside | Blocked destinations use the relay, the rest is direct |
-| Solid tunnel | All TCP connections use the relay |
+| Straight arrow | Everything is direct |
+| Fork | Blocked destinations use the relay, the rest is direct |
+| Turn arrow | All TCP connections use the relay |
 | Exclamation mark | Something is wrong; open the panel to see what |
-| Slash | No network |
+| Wi-Fi with a slash | No network |
 
 | Label | What it does |
 |---|---|

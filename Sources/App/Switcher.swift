@@ -116,13 +116,13 @@ final class Switcher {
         state.tailscaleInstalled && state.tailscale != "Stopped" && !state.tailscaleHealthy
     }
 
-    /// 選單列圖示。隧道填滿的程度對應跳板的三個狀態,一眼看得出有多少流量走進去。
+    /// 選單列圖示。路牌上的箭頭對應跳板的三個狀態:直行、岔路、轉彎。
     /// 不對勁的原因寫在面板的標題;圖示只分「有東西壞了」與「沒有網路」,再細在這個大小看不出來。
-    var icon: TunnelIcon {
+    var icon: RouteIcon {
         if connectionProblem != nil { return .alert }
         if !state.online { return .offline }
         if !state.dnsHealthy || relayDown || tailscaleTrouble { return .alert }
-        return TunnelIcon(rawValue: state.relayMode) ?? .off
+        return RouteIcon(rawValue: state.relayMode) ?? .off
     }
 
     var iconTint: Color {
