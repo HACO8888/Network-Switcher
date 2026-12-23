@@ -29,3 +29,10 @@ DOH_URL="https://dns.example.com/world-query"
 # **伺服器換 IP 時記得改這裡。**
 DOH_HOST="dns.example.com"
 DOH_IP="203.0.113.20"
+
+# 備援的 DoH 端點(選填)。上面那台沒有回應時才用,留空就是沒有備援 ——
+# 那時「牆外的世界」模式下全機的 DNS 會跟著它一起停。
+#
+# 要寫成 IP 開頭的網址(例如 https://1.1.1.1/dns-query),轉發器才不必先解析它。
+# 預設留空,因為這等於把查詢直接交給第三方,要不要由你決定。
+DOH_FALLBACK=""
