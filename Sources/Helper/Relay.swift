@@ -405,15 +405,84 @@ enum Relay {
         // 「關掉了但行為還在」。所以依 anchor 反查真正佔用重導埠的行程收乾淨。
         //
         // 不用 `pkill -f sshuttle`:任何命令列剛好含這個字的無關行程都會被誤殺。
-        for anchor in liveAnchors() {
-            if let port = anchor.split(separator: "-").last {
-                let pids = run("/usr/sbin/lsof",
-                               ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN", "-t"]).out
-                for raw in pids.split(separator: "\n") {
-                    if let pid = Int32(raw.trimmingCharacters(in: .whitespaces)) { terminate(pid) }
-                }
+        //
+        // 空的 anchor 移除不掉、只會越積越多(見 docs/internals.md「pf anchor 會累積」),
+        // 所以聽埠的行程只查**一次**、清過的不再清。原本每個 anchor 各跑一次 lsof,
+        // 十幾個加起來要好幾秒,機器忙的時候四十秒 —— 而開跳板前後會收好幾次。
+        let anchors = liveAnchors().filter { !flushedAnchors.contains($0) }
+        guard !anchors.isEmpty else { return }
+        let listeners = parseListeners(run("/usr/sbin/lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"], timeout: 15).out)
+        for anchor in anchors {
+            if let port = anchor.split(separator: "-").last.flatMap({ Int($0) }) {
+                for pid in listeners[port] ?? [] { terminate(pid) }
             }
-            run("/sbin/pfctl", ["-a", anchor, "-F", "all"])
+            if run("/sbin/pfctl", ["-a", anchor, "-F", "all"]).status == 0 { flushedAnchors.insert(anchor) }
+        }
+    }
+
+    /// 已經清空的 anchor。開新的跳板時整份作廢 —— 新的 sshuttle 可能重用同一個埠。
+    /// 只在 processGate 裡面動它。
+    private nonisolated(unsafe) static var flushedAnchors: Set<String> = []
+
+    /// `lsof -Fpn` 的輸出:`p<pid>` 一行,之後每個 socket 一行 `n<位址>:<埠>`。
+    static func parseListeners(_ output: String) -> [Int: [Int32]] {
+        var out: [Int: [Int32]] = [:]
+        var pid: Int32 = 0
+        for line in output.split(whereSeparator: \.isNewline) {
+            if line.hasPrefix("p") { pid = Int32(line.dropFirst()) ?? 0 }
+            else if line.hasPrefix("n"), pid > 1, let port = line.split(separator: ":").last.flatMap({ Int($0) }),
+                    out[port]?.contains(pid) != true { out[port, default: []].append(pid) }
+        }
+        return out
+    }
+
+    // MARK: - 真的有在導嗎
+
+    /// 直接問「連線有沒有進到跳板」。nil = 判斷不出來。
+    ///
+    /// 開一條連線到一定會被導的位址,再看系統的連線表:被導走的話,會有另一端出現在
+    /// 127.0.0.1(sshuttle 收下的那一頭),對方正好是我們這條連線的位址與埠。
+    ///
+    /// 不看「被擋的網站通不通」:網路根本沒擋的時候直連也會通,於是重導壞了也量不出來 ——
+    /// 2026-12-23 就是這樣,跳板「開著」、面板也這麼說,流量其實全部直連。
+    static func intercepting() -> Bool? {
+        guard runningPID != nil else { return nil }
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(443).bigEndian
+        // 種子路由裡的位址。不必真的有人在聽:被導的話,握手是本機的 sshuttle 完成的。
+        guard inet_pton(AF_INET, "192.200.0.111", &addr.sin_addr) == 1,
+              fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { return nil }
+        let size = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let started = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, size) }
+        }
+        // 沒有網路(ENETUNREACH 之類)是「不知道」,不是「沒在導」。
+        guard started == 0 || errno == EINPROGRESS else { return nil }
+        var p = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        _ = poll(&p, 1, 3000)
+
+        var mine = sockaddr_in()
+        var length = size
+        let named = withUnsafeMutablePointer(to: &mine) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) }
+        }
+        guard named == 0, mine.sin_port != 0 else { return nil }
+        var text = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        guard inet_ntop(AF_INET, &mine.sin_addr, &text, socklen_t(text.count)) != nil else { return nil }
+        let table = run("/usr/sbin/netstat", ["-anp", "tcp"], timeout: 10)
+        guard table.status == 0 else { return nil }
+        return isIntercepted(table.out, source: "\(String(cString: text)).\(UInt16(bigEndian: mine.sin_port))")
+    }
+
+    /// `tcp4  0  0  127.0.0.1.12300  192.168.1.5.54321  ESTABLISHED`
+    static func isIntercepted(_ netstat: String, source: String) -> Bool {
+        netstat.split(whereSeparator: \.isNewline).contains { line in
+            let c = line.split(separator: " ", omittingEmptySubsequences: true)
+            return c.count >= 5 && c[3].hasPrefix("127.0.0.1.") && c[4] == source
         }
     }
 
@@ -424,9 +493,50 @@ enum Relay {
     static var sshOptions: [String] {
         var o = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=accept-new",
                  "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]
+        // 全部共用一條連線:開跳板前的試連、sshuttle、遠端量測。
+        //
+        // 不共用的話每開一次就是兩條新連線,量測再一條。主機常有連線次數限制(我們自己的
+        // server/harden.sh 就設了 `ufw limit 22/tcp`:30 秒六次),換網路時連試幾次就會被擋,
+        // 看起來是 `Connection refused` 或「broken pipe」。2026-12-13 起的十天被自家主機擋了 492 次。
+        if prepareSocketDir() {
+            o += ["-o", "ControlMaster=auto", "-o", "ControlPath=\(socketDir)/%C", "-o", "ControlPersist=120"]
+        }
         if let port = splitTarget(config()["host"] ?? "").port { o += ["-p", String(port)] }
         if let key = sshKey, !key.isEmpty { o += ["-i", key] }
         return o
+    }
+
+    private static let socketDir = "/var/run/networkswitcher-ssh"
+
+    /// 拿得到這個 socket 就能用這條連線在跳板主機上執行指令,所以目錄只能有 root 進得去。
+    private static func prepareSocketDir() -> Bool {
+        try? FileManager.default.createDirectory(atPath: socketDir, withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
+        return chmod(socketDir, 0o700) == 0 && chown(socketDir, 0, 0) == 0
+    }
+
+    /// 共用連線是從哪個本機位址連出去的(空字串 = 不知道)。
+    private static let sharedOrigin = Locked("")
+
+    /// 收掉共用的那條。網路換了之後它是死的,而後來的人會乖乖排在它後面等到逾時。
+    private static func closeShared() {
+        guard !sshTarget.isEmpty else { return }
+        run("/usr/bin/ssh", ["-O", "exit"] + sshOptions + [sshTarget], timeout: 5)
+        sharedOrigin.value = ""
+    }
+
+    /// 開跳板前試連一次。失敗就收掉共用連線、從頭連,再試一次 ——
+    /// 睡醒之後那條多半已經斷了,只是還沒有人發現。
+    private static func tryRelayHost() -> (status: Int32, out: String) {
+        let first = run("/usr/bin/ssh", sshOptions + [sshTarget, "true"], timeout: 12)
+        if first.status == 0 {
+            if sharedOrigin.value.isEmpty { sharedOrigin.value = currentAddress() }
+            return first
+        }
+        closeShared()
+        let second = run("/usr/bin/ssh", sshOptions + [sshTarget, "true"], timeout: 20)
+        if second.status == 0 { sharedOrigin.value = currentAddress() }
+        return second
     }
 
     @discardableResult
@@ -446,7 +556,7 @@ enum Relay {
     private static let lastProblem = Locked("")
 
     /// 呼叫端已經拿著 processGate。
-    private static func launch(_ target: RelayMode) -> String? {
+    private static func launch(_ target: RelayMode, retrying: Bool = false) -> String? {
         guard !sshTarget.isEmpty else {
             return "還沒設定跳板主機 —— 填好 config.sh 再跑一次 sudo ./install.sh"
         }
@@ -466,7 +576,7 @@ enum Relay {
         //
         // **要在 stop() 之前試。** 原本是先收掉舊的再試連,於是重開的空窗多了整個
         // SSH 握手的時間;更糟的是連不上時,一條本來好好的跳板已經被自己拆了。
-        let probe = run("/usr/bin/ssh", sshOptions + [sshTarget, "true"], timeout: 20)
+        let probe = tryRelayHost()
         if probe.status != 0 {
             let why = probe.out.split(whereSeparator: \.isNewline)
                 .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -502,9 +612,10 @@ enum Relay {
                 // `mode: off` 但 `running: true`,介面顯示「全部直連」
                 // 而跳板其實開著,兩邊各說各話。
                 writeList(modePath, [target.rawValue])
+                flushedAnchors.removeAll()
                 rememberOrigin()
                 watchExit(of: pid)
-                return nil
+                return confirmOrRepair(target, retrying: retrying)
             }
             usleep(250_000)
         }
@@ -536,6 +647,31 @@ enum Relay {
         }
         let bad = ["fatal", "error", "denied", "refused", "timed out", "unreachable", "failed"]
         return lines.last { l in bad.contains { l.lowercased().contains($0) } } ?? lines.last
+    }
+
+    /// 行程起來了不等於有作用:換上我們自己的規則(見 pfRules),再當場驗一次。
+    ///
+    /// **不要用 `pfctl -f /etc/pf.conf` 重建主規則。** 原本是那樣修的,確實會好 —— 因為它把排在
+    /// 後面的東西全清掉了,包括網路共享的 NAT。跳板是好了,虛擬機可能就斷網了。
+    private static func confirmOrRepair(_ target: RelayMode, retrying: Bool) -> String? {
+        // sshuttle 是先變成背景行程、才寫規則。要等它寫完再換,不然會反過來被它蓋掉。
+        for _ in 0..<40 {
+            if let anchor = currentAnchor(), !run("/sbin/pfctl", ["-a", anchor, "-s", "rules"]).out
+                .split(whereSeparator: \.isNewline).filter({ $0.hasPrefix("pass") }).isEmpty { break }
+            usleep(250_000)
+        }
+        if !loadRules(target == .all ? ["0.0.0.0/0"] : routes(), all: target == .all) {
+            Log.write("!! 換不上跳板的規則,先用 sshuttle 自己的")
+        }
+        // WARP 連著時重導本來就無效,驗了也沒有意義(見 BypassPolicy)。
+        guard !WARP.connectedForIdentity(), intercepting() == false else { return nil }
+        guard !retrying else {
+            Log.write("!! 跳板起來了,但流量沒有進來")
+            return nil
+        }
+        // 主規則裡沒有我們的 anchor(別人重寫過整份):重開一次,sshuttle 會重新掛上去。
+        Log.write("跳板起來了,但流量沒有進來,再開一次")
+        return launch(target, retrying: true)
     }
 
     // MARK: - 斷了要馬上知道
@@ -595,10 +731,14 @@ enum Relay {
     /// 開跳板時這台用的本機位址。放 /var/run:跟著 sshuttle 活,helper 重啟也讀得到。
     private static let originPath = "/var/run/networkswitcher-sshuttle.origin"
 
+    private static func currentAddress() -> String {
+        guard let interface = NetworkService.defaultRouteInterface() else { return "" }
+        return NetworkService.ipv4Addresses()?.first { $0.interface == interface }?.address ?? ""
+    }
+
     private static func rememberOrigin() {
-        guard let interface = NetworkService.defaultRouteInterface(),
-              let address = NetworkService.ipv4Addresses()?.first(where: { $0.interface == interface })?.address
-        else { return }
+        let address = currentAddress()
+        guard !address.isEmpty else { return }
         try? address.write(toFile: originPath, atomically: true, encoding: .utf8)
     }
 
@@ -618,6 +758,7 @@ enum Relay {
     static func dropIfStranded() {
         processGate.lock()
         defer { processGate.unlock() }
+        if isStranded(origin: sharedOrigin.value, addresses: NetworkService.ipv4Addresses()?.map(\.address)) { closeShared() }
         guard runningPID != nil else { return }
         let origin = ((try? String(contentsOfFile: originPath, encoding: .utf8)) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -628,21 +769,35 @@ enum Relay {
 
     // MARK: - 改路由不重開
 
-    /// 跟 sshuttle(methods/pf.py)同一套規則、同一個順序。
+    /// 跟 sshuttle(methods/pf.py)同一套規則,但過濾規則多了 `quick`。
     ///
-    /// pf 的過濾規則是**最後一條符合的算數**,所以要照前綴長度由短到長排,
-    /// 同長度時排除放在後面 —— 跳板主機自己的 /32 才排除得掉。
+    /// pf 平常是**最後一條符合的算數**,而別人的 anchor 可能排在我們後面。2026-12-23 查到的就是:
+    /// macOS 的網路共享(OrbStack 之類的虛擬機會叫起它)把 `com.apple.internet-sharing` 掛在最後,
+    /// 裡面的 `pass` 蓋掉我們的 `route-to lo0` —— sshuttle 活著、規則也都在,流量卻全部直連。
+    /// `quick` 是符合就定案,後面排什麼都不影響。
+    ///
+    /// 所以順序也要反過來:前綴長的在前,同長度時排除放在前面 —— 跳板主機自己的 /32 才排除得掉。
     static func pfRules(port: Int, include: [Prefix], exclude: [Prefix]) -> String {
         let all = (include.map { (p: $0, out: false) } + exclude.map { (p: $0, out: true) })
-            .sorted { ($0.p.length, $0.out ? 1 : 0, $0.p.normalized) < ($1.p.length, $1.out ? 1 : 0, $1.p.normalized) }
+            .sorted { (-$0.p.length, $0.out ? 0 : 1, $0.p.normalized) < (-$1.p.length, $1.out ? 0 : 1, $1.p.normalized) }
         let rdr = all.filter { !$0.out }.map {
             "rdr pass on lo0 inet proto tcp from ! 127.0.0.1 to \($0.p.normalized) -> 127.0.0.1 port \(port)"
         }
         let pass = all.map {
-            $0.out ? "pass out inet proto tcp to \($0.p.normalized)"
-                : "pass out route-to lo0 inet proto tcp to \($0.p.normalized) keep state"
+            $0.out ? "pass out quick inet proto tcp to \($0.p.normalized)"
+                : "pass out quick route-to lo0 inet proto tcp to \($0.p.normalized) keep state"
         }
         return (rdr + pass).joined(separator: "\n") + "\n"
+    }
+
+    /// 正在跑的 sshuttle 用的 anchor。重導埠從行程反查,不從 anchor 清單猜 ——
+    /// 舊的 anchor 會留下空殼(見 docs/internals.md「pf anchor 會累積」)。
+    private static func currentAnchor() -> String? {
+        guard let pid = runningPID else { return nil }
+        let listening = parseListeners(run("/usr/sbin/lsof", ["-nP", "-a", "-p", "\(pid)", "-iTCP", "-sTCP:LISTEN", "-Fpn"],
+                                           timeout: 10).out)
+        let anchors = Set(liveAnchors())
+        return listening.keys.map { "sshuttle-\($0)" }.first { anchors.contains($0) }
     }
 
     /// 把正在跑的跳板換成另一組路由,**不重開 sshuttle**。回傳有沒有成功。
@@ -652,27 +807,22 @@ enum Relay {
     /// 八天內 97 次。其實要改的只有它寫進 pf 的規則:`pfctl -a <anchor> -f` 是原子替換,
     /// 已經建立的連線靠 state 走,不受影響;sshuttle 那端則是問 pf 原本的目的地是哪裡,
     /// 不在乎路由清單長什麼樣。
-    private static func loadRules(_ subnets: [String]) -> Bool {
-        guard let pid = runningPID else { return false }
-        // 重導埠從行程反查,不從 anchor 清單猜 —— 舊的 anchor 會留下空殼(見 docs/internals.md「pf anchor 會累積」)。
-        let ports = run("/usr/sbin/lsof", ["-nP", "-a", "-p", "\(pid)", "-iTCP", "-sTCP:LISTEN", "-Fn"], timeout: 10)
-            .out.split(separator: "\n").compactMap { line -> Int? in
-                line.hasPrefix("n127.0.0.1:") ? Int(line.dropFirst("n127.0.0.1:".count)) : nil
-            }
-        let anchors = Set(liveAnchors())
-        guard let port = ports.first(where: { anchors.contains("sshuttle-\($0)") }) else { return false }
+    private static func loadRules(_ subnets: [String], all: Bool = false) -> Bool {
+        guard let anchor = currentAnchor(), let port = anchor.split(separator: "-").last.flatMap({ Int($0) })
+        else { return false }
         // 跳板主機解不出來就別動:少了那條排除,SSH 會被自己導進去,當場斷線。
         let host = VPNEndpoints.resolve(relayHostIP).compactMap(Prefix.init).filter { !$0.isV6 }
         guard !host.isEmpty else { return false }
 
         let rules = pfRules(port: port,
                             include: subnets.compactMap(Prefix.init).filter { !$0.isV6 }.map(\.network),
-                            exclude: host + [Prefix("127.0.0.1/32")!])
+                            exclude: host + [Prefix("127.0.0.1/32")!]
+                                + (all ? (bypassSubnets + CampusVPN.reservedNetworks()).compactMap(Prefix.init) : []))
         let path = "/var/run/networkswitcher-pf.rules"
         guard FileManager.default.createFile(atPath: path, contents: Data(rules.utf8),
                                              attributes: [.posixPermissions: 0o600]) else { return false }
         defer { try? FileManager.default.removeItem(atPath: path) }
-        let r = run("/sbin/pfctl", ["-a", "sshuttle-\(port)", "-f", path], timeout: 15)
+        let r = run("/sbin/pfctl", ["-a", anchor, "-f", path], timeout: 15)
         if r.status != 0 { Log.write("!! 熱更新跳板路由失敗:\(r.out.suffix(200))") }
         return r.status == 0
     }
@@ -723,6 +873,10 @@ enum Relay {
         // 少了這步的症狀是「Tailscale 連得上但一直有 relay server unavailable」——
         // 控制平面通了,資料平面的中繼卻停在幾個月前的節點清單上。
         if target != .off { refreshDERPRoutes() }
+        // 「有沒有在跑」與「開」要在同一把鎖裡。分開的話,看的時候沒在跑、等到鎖時自檢已經
+        // 開好了,於是把剛開好的那條收掉再開一次(2026-12-23:37 秒開好、38 秒就被關)。
+        processGate.lock()
+        defer { processGate.unlock() }
         // 已經是這個模式就只更新路由 —— 從「自動(目前智慧)」改成「智慧」不該斷線。
         if target == .smart, runningPID != nil, mode() == .smart {
             if let problem = syncRoutes() { return ["ok": false, "error": problem] }
@@ -940,6 +1094,7 @@ enum Relay {
         }
         let saved = policy().fixedMode
         stop()
+        closeShared()   // 上一支 helper 留下的,不知道是從哪個網路連的
         guard let saved else {
             RelayAuto.evaluate(reason: "啟動")
             return

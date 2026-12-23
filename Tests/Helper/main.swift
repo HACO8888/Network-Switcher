@@ -545,8 +545,11 @@ do {
     let lines = rules.split(separator: "\n").map(String.init)
     check("rdr per included subnet", lines.filter { $0.hasPrefix("rdr") }.count == 2)
     check("translation before filtering", lines[0].hasPrefix("rdr") && lines[1].hasPrefix("rdr") && lines[2].hasPrefix("pass"))
-    check("wide prefixes first, exclusions last", lines[2].contains("192.200.0.0/24") && lines.suffix(2).allSatisfy { !$0.contains("route-to") })
-    check("no includes still excludes", Relay.pfRules(port: 1, include: [], exclude: [Prefix("127.0.0.1/32")!]) == "pass out inet proto tcp to 127.0.0.1/32\n")
+    check("every filter rule is final", lines.filter { $0.hasPrefix("pass") }.allSatisfy { $0.hasPrefix("pass out quick ") })
+    check("exclusions first, wide prefixes last", lines[2].contains("127.0.0.1/32") && lines[3].contains("198.51.100.1/32") && lines.last!.contains("192.200.0.0/24"))
+    let nested = Relay.pfRules(port: 1, include: [Prefix("0.0.0.0/0")!, Prefix("10.1.1.1/32")!], exclude: [Prefix("10.0.0.0/8")!]).split(separator: "\n").filter { $0.hasPrefix("pass") }
+    check("an exclusion beats the wider include, a longer include beats it", nested[0].contains("10.1.1.1/32") && nested[1].contains("10.0.0.0/8") && nested[2].contains("0.0.0.0/0"))
+    check("no includes still excludes", Relay.pfRules(port: 1, include: [], exclude: [Prefix("127.0.0.1/32")!]) == "pass out quick inet proto tcp to 127.0.0.1/32\n")
 
     check("stranded when source address is gone", Relay.isStranded(origin: "10.0.0.5", addresses: ["127.0.0.1", "10.1.0.9"]))
     check("not stranded while address remains", !Relay.isStranded(origin: "10.0.0.5", addresses: ["10.0.0.5", "10.1.0.9"]))
@@ -569,6 +572,11 @@ do {
     """
     check("syslog reason prefers the fatal line", Relay.pickReason(log)?.contains("failed to establish") == true)
     check("no syslog lines → nil", Relay.pickReason("Timestamp Ty Process") == nil)
+    let ls = Relay.parseListeners("p100\nn127.0.0.1:12300\nn[::1]:12300\np200\nn*:22\np1\nn*:80\n")
+    check("listeners grouped by port, launchd never a target", ls == [12300: [100], 22: [200]])
+    let ns = "Proto Recv-Q\ntcp4  0  0  192.168.1.5.54321  192.200.0.111.443  ESTABLISHED\ntcp4  0  0  127.0.0.1.12300  192.168.1.5.54321  ESTABLISHED\n"
+    check("intercepted when the other end is local", Relay.isIntercepted(ns, source: "192.168.1.5.54321"))
+    check("direct connection is not intercepted", !Relay.isIntercepted(ns, source: "192.168.1.5.5432") && !Relay.isIntercepted("tcp4 0 0 192.168.1.5.54321 192.200.0.111.443 ESTABLISHED", source: "192.168.1.5.54321"))
     check("own command line is readable", Relay.commandLine(of: getpid())?.contains("helper-tests") == true)
 }
 

@@ -98,17 +98,11 @@ enum RelayAuto {
 
     // MARK: - pf 重導失效的自動修復
     //
-    // 症狀:跳板在跑、路由表上也有那個網段,但流量還是走實體介面被擋。
-    // 實測發生在 WARP 連斷之後 —— 它的排除機制會切路由,跟 sshuttle 的
-    // pf 重導搶同一段。
+    // 症狀:跳板在跑、路由表上也有那個網段,但流量沒有進來。成因是別人動過 pf 的主規則
+    // (WARP 連斷、網路共享啟動),我們的 anchor 沒有人會走到了。重開 sshuttle 會重新掛上去。
     //
-    // 修法是**重建** base ruleset 再重開 sshuttle,不是清空:
-    //
-    //     只 pfctl -F all(清空)                 → 控制平面 000
-    //     補上 -f /etc/pf.conf + 重開跳板         → 控制平面 200
-    //
-    // 所以這裡只做 `-f`。`-F all` 單獨跑會連系統開機時載入的規則一起清掉,
-    // 到下次重開機之前防火牆都是空的 —— 自動化絕不能做那件事。
+    // 這裡**不碰**主規則:`pfctl -F all` 會讓防火牆空到下次開機,`pfctl -f /etc/pf.conf` 會清掉
+    // 網路共享的 NAT。兩個都是修好自己、弄壞別人。
 
     private nonisolated(unsafe) static var lastRepair: Date?
     /// 兩次修復之間至少隔這麼久。修不好的話重複重建 pf 只會讓事情更糟,
@@ -128,37 +122,22 @@ enum RelayAuto {
         // 修了只是每十分鐘白斷一次。
         guard !id.warp else { return }
 
-        var args = ["-sS", "--max-time", "8", "-o", "/dev/null", "--interface", id.interface]
-        args.append(probeURL)
-        // 連兩次不通才算壞。修復本身會砍斷所有經跳板的連線,一次八秒逾時不值得付這個代價 ——
-        // 先前 25 次修復裡有 12 次修完照樣不通,代表當時根本不是重導的問題。
+        // 連兩次都確定沒在導才算壞。修復本身會砍斷所有經跳板的連線,不能為了一次量不準付這個代價。
         for attempt in 0..<2 {
-            if run("/usr/bin/curl", args).status == 0 { return }   // 導得好好的
+            guard Relay.intercepting() == false else { return }   // 在導,或判斷不出來
             if attempt == 0 { Thread.sleep(forTimeInterval: 3) }
         }
-        // 直連的對照組也不通就是整條線不穩,重建防火牆幫不上忙。
-        guard run("/usr/bin/curl", ["-sS", "--max-time", "8", "-o", "/dev/null", controlURL]).status == 0
-        else { return }
 
         Relay.processGate.lock()
         defer { Relay.processGate.unlock() }
         // 量的這段時間別條執行緒可能已經收掉或重開了。
-        guard Relay.policy() != .off, Relay.runningPID != nil else { return }
-        let mode = Relay.mode()
+        guard Relay.policy() != .off, Relay.runningPID != nil, Relay.intercepting() == false else { return }
         lastRepair = Date()
-        Log.write("跳板在跑但重導失效(綁 \(id.interface) 探測不通),重建 pf 並重開")
-        let reload = run("/sbin/pfctl", ["-f", "/etc/pf.conf"], timeout: 20)
-        if reload.status != 0 {
-            Log.write("!! pfctl -f 失敗:\(reload.out.prefix(160))")
-        }
+        Log.write("跳板在跑,但流量沒有進來,重開")
         // 重開成**原本的**模式。原本寫死 .smart,於是選「全部」的人修復一次之後
         // 就安靜地變成只有路由表上的走跳板,其餘流量全部外露。
-        Relay.restart(mode)
-
-        // 修完再量一次並記錄結果 —— 自動重建防火牆卻不留痕跡,
-        // 之後沒有人查得出「當時到底發生什麼」。
-        let after = run("/usr/bin/curl", args)
-        Log.write(after.status == 0 ? "重導已恢復" : "!! 重建後仍不通,可能不是 pf 的問題")
+        Relay.restart(Relay.mode())
+        Log.write(Relay.intercepting() == true ? "重導已恢復" : "!! 重開之後還是沒有恢復")
     }
 
     /// 這個網路的判定結果,給介面說明「跳板為什麼是開的」。

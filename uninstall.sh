@@ -54,6 +54,7 @@ if [ -f "$VPNPID" ] && ps -p "$(cat "$VPNPID")" -o command= 2>/dev/null | grep -
 	kill "$(cat "$VPNPID")" && sleep 3 && echo "  ✓ 校園 VPN"
 fi
 rm -rf /var/run/networkswitcher-vpn
+pkill -f "ControlPath=/var/run/networkswitcher-ssh/" 2>/dev/null; rm -rf /var/run/networkswitcher-ssh
 grep -ls '^# networkswitcher wg ' /etc/resolver/* 2>/dev/null | while read -r f; do rm -f "$f"; done
 rm -rf /var/run/networkswitcher-wg
 
