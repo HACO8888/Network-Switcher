@@ -1,8 +1,5 @@
-// 圖示產生器
-//
-// 產出兩組東西:
-//   build/AppIcon.iconset/*   — App 圖示各尺寸,交給 iconutil 打包成 .icns
-//   build/Resources/*.png     — 選單列的 template image(黑色 + alpha,系統會自動配合明暗)
+// 圖示產生器:build/AppIcon.iconset/* — App 圖示各尺寸,交給 iconutil 打包成 .icns。
+// 選單列的圖示在 Sources/App/TunnelIcon.swift,同一個造型。
 //
 // 全部用 CoreGraphics 畫,不依賴任何素材檔。
 
@@ -15,11 +12,14 @@ let outputRoot = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "b
 
 // MARK: - 調色
 
-let ink = CGColor(red: 0.055, green: 0.071, blue: 0.086, alpha: 1)      // #0E1216
-let inkTop = CGColor(red: 0.106, green: 0.145, blue: 0.192, alpha: 1)   // #1B2531
-let cobalt = CGColor(red: 0.129, green: 0.282, blue: 1.0, alpha: 1)     // #2148FF
-let rail = CGColor(red: 0.259, green: 0.310, blue: 0.365, alpha: 1)     // #424F5D
-let bright = CGColor(red: 1, green: 1, blue: 1, alpha: 1)
+func rgb(_ hex: Int) -> CGColor {
+    CGColor(red: CGFloat(hex >> 16 & 0xFF) / 255, green: CGFloat(hex >> 8 & 0xFF) / 255,
+            blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
+}
+
+let backdrop = [rgb(0x3D6BFF), rgb(0x1A2FC4)]                       // 山體:鈷藍
+let rings = [rgb(0x1626A0), rgb(0x101B78), rgb(0x0A1152)]           // 洞壁:越深越暗
+let glow = [rgb(0xFFFFFF), rgb(0xBFE3FF)]                           // 盡頭的光
 
 // MARK: - 工具
 
@@ -49,51 +49,30 @@ func squirclePath(in rect: CGRect) -> CGPath {
     return CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
 }
 
-// MARK: - 主形狀:地道
+// MARK: - 主形狀:隧道
 //
-// 一個拱門,底下三條軌道匯入 — 三個世界,一個入口。
-// 這是整個專案的核心動作,拿來當識別。
+// 一層一層往內縮、越來越暗的洞壁,盡頭是亮的,路從亮處鋪出來。
+// 「從這頭進去、從牆外出來」是整個專案的核心動作,拿來當識別。
 
-func drawArch(in ctx: CGContext, size s: CGFloat, stroke: CGColor, dot: CGColor, ground: CGColor?) {
-    let lineWidth = s * 0.095
-    let archWidth = s * 0.52
-    let baseline = s * 0.235
-    let archTop = s * 0.80
-    let centreX = s / 2
-    let radius = archWidth / 2
-
-    // 地平線 — 讓拱門站在地上,才讀得出是隧道口而不是磁鐵。
-    if let ground {
-        ctx.setStrokeColor(ground)
-        ctx.setLineWidth(lineWidth * 0.62)
-        ctx.setLineCap(.round)
-        ctx.move(to: CGPoint(x: s * 0.135, y: baseline))
-        ctx.addLine(to: CGPoint(x: s * 0.865, y: baseline))
-        ctx.strokePath()
-    }
-
-    // 拱門本體:兩根柱子 + 半圓頂。
-    ctx.setStrokeColor(stroke)
-    ctx.setLineWidth(lineWidth)
-    ctx.setLineCap(.round)
-    ctx.setLineJoin(.round)
-    let path = CGMutablePath()
-    path.move(to: CGPoint(x: centreX - radius, y: baseline + lineWidth * 0.35))
-    path.addLine(to: CGPoint(x: centreX - radius, y: archTop - radius))
-    path.addArc(center: CGPoint(x: centreX, y: archTop - radius),
-                radius: radius, startAngle: .pi, endAngle: 0, clockwise: true)
-    path.addLine(to: CGPoint(x: centreX + radius, y: baseline + lineWidth * 0.35))
-    ctx.addPath(path)
-    ctx.strokePath()
-
-    // 隧道盡頭的光。
-    ctx.setFillColor(dot)
-    let dotRadius = s * 0.072
-    ctx.fillEllipse(in: CGRect(x: centreX - dotRadius, y: archTop - radius - dotRadius,
-                               width: dotRadius * 2, height: dotRadius * 2))
+func archPath(_ r: CGRect) -> CGPath {
+    let p = CGMutablePath(), radius = r.width / 2
+    p.move(to: CGPoint(x: r.minX, y: r.minY))
+    p.addLine(to: CGPoint(x: r.minX, y: r.maxY - radius))
+    p.addArc(center: CGPoint(x: r.midX, y: r.maxY - radius), radius: radius,
+             startAngle: .pi, endAngle: 0, clockwise: true)
+    p.addLine(to: CGPoint(x: r.maxX, y: r.minY))
+    p.closeSubpath()
+    return p
 }
 
-// MARK: - App 圖示
+func fill(_ ctx: CGContext, _ path: CGPath, _ colors: [CGColor], from: CGPoint, to: CGPoint) {
+    ctx.saveGState()
+    ctx.addPath(path)
+    ctx.clip()
+    let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors as CFArray, locations: nil)!
+    ctx.drawLinearGradient(g, start: from, end: to, options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+    ctx.restoreGState()
+}
 
 func renderAppIcon(_ size: Int) -> CGImage {
     let s = CGFloat(size)
@@ -102,24 +81,47 @@ func renderAppIcon(_ size: Int) -> CGImage {
     // Apple 的圖示格線:內容佔畫布約 80%,四周留白給系統陰影。
     let inset = s * 0.098
     let body = CGRect(x: inset, y: inset, width: s - inset * 2, height: s - inset * 2)
+    let w = body.width
+    let plate = squirclePath(in: body)
+    fill(ctx, plate, backdrop, from: CGPoint(x: 0, y: body.maxY), to: CGPoint(x: 0, y: body.minY))
 
     ctx.saveGState()
-    ctx.addPath(squirclePath(in: body))
+    ctx.addPath(plate)
     ctx.clip()
-    let gradient = CGGradient(
-        colorsSpace: CGColorSpaceCreateDeviceRGB(),
-        colors: [inkTop, ink] as CFArray, locations: [0, 1])!
-    ctx.drawLinearGradient(gradient,
-                           start: CGPoint(x: 0, y: body.maxY),
-                           end: CGPoint(x: 0, y: body.minY), options: [])
-    ctx.restoreGState()
+    ctx.translateBy(x: body.midX, y: body.minY)
 
-    // 內容畫在 body 的座標系裡。
+    // 洞壁。小尺寸只留一層:16px 裡擠三層就是一團灰。
+    let widths: [CGFloat] = size < 64 ? [0.74] : [0.78, 0.64, 0.51]
+    let floor = w * 0.17
+    for (i, k) in widths.enumerated() {
+        let width = w * k
+        ctx.addPath(archPath(CGRect(x: -width / 2, y: floor, width: width, height: width * 0.90)))
+        ctx.setFillColor(size < 64 ? rings[2] : rings[i])
+        ctx.fillPath()
+    }
+
+    // 盡頭的光。
+    let mouth = w * (size < 64 ? 0.42 : 0.37)
+    let opening = CGRect(x: -mouth / 2, y: floor, width: mouth, height: mouth * 1.02)
     ctx.saveGState()
-    ctx.translateBy(x: body.minX, y: body.minY)
-    drawArch(in: ctx, size: body.width, stroke: cobalt, dot: bright, ground: rail)
+    if size >= 64 {
+        ctx.setShadow(offset: .zero, blur: w * 0.09, color: rgb(0x6FB6FF))
+    }
+    ctx.addPath(archPath(opening))
+    ctx.setFillColor(glow[1])
+    ctx.fillPath()
     ctx.restoreGState()
+    fill(ctx, archPath(opening), glow, from: CGPoint(x: 0, y: opening.maxY), to: CGPoint(x: 0, y: opening.minY))
 
+    // 路:從洞口往前鋪開。
+    let road = CGMutablePath()
+    road.move(to: CGPoint(x: -mouth / 2, y: floor))
+    road.addLine(to: CGPoint(x: mouth / 2, y: floor))
+    road.addLine(to: CGPoint(x: w * 0.40, y: 0))
+    road.addLine(to: CGPoint(x: -w * 0.40, y: 0))
+    road.closeSubpath()
+    fill(ctx, road, [glow[1], rgb(0x7DB4FF)], from: CGPoint(x: 0, y: floor), to: .zero)
+    ctx.restoreGState()
     return ctx.makeImage()!
 }
 
