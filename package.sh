@@ -1,51 +1,60 @@
 #!/bin/bash
-# 打包成 dmg。
+# 打包成可以給別人用的 dmg(build/Network-Switcher-<版本>.dmg)。
 #
-# 這個 dmg 只裝 App 本身。特權元件(helper、轉發器、LaunchDaemon)還是要跑
-# install.sh —— 沒有 Developer ID 就沒辦法用 SMAppService 註冊特權服務,
-# 所以 dmg 裡附一份說明,拖進 /Applications 之後仍需一次 sudo。
+# 磁碟裡是「編譯好的程式 + 安裝腳本」,不是只有 App:App 要靠常駐的 root 助手才能做事,
+# 只把 App 拖進 Applications 什麼都不會發生。原本就是那樣,說明還叫人「到專案目錄裡跑」——
+# 而下載 dmg 的人根本沒有專案目錄。
 set -euo pipefail
 cd "$(dirname "$0")"
 
 APP_NAME="Network Switcher"
 VOL_NAME="$APP_NAME"
 STAGING="build/dmg"
-DMG="build/$APP_NAME.dmg"
 APP="build/$APP_NAME.app"
 
-[ -d "build/$APP_NAME.app" ] || { echo "還沒編譯。先跑:./build.sh"; exit 1; }
+echo "→ 編譯(Apple Silicon + Intel)"
+ARCHS="arm64 x86_64" ./build.sh
+
+VERSION="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/Contents/Info.plist")"
+DMG="build/Network-Switcher-$VERSION.dmg"
 
 rm -rf "$STAGING" "$DMG"
-mkdir -p "$STAGING"
+mkdir -p "$STAGING/build" "$STAGING/server"
+cp -R "$APP" "$STAGING/build/"
+cp build/networkswitcher-helper build/networkswitcher-forwarder "$STAGING/build/"
+cp quick-install.sh install.sh uninstall.sh config.example.sh LICENSE README.md README.en.md "$STAGING/"
+cp server/setup-relay.sh "$STAGING/server/"
 
-cp -R "build/$APP_NAME.app" "$STAGING/"
-ln -s /Applications "$STAGING/Applications"
-
-# 拖進 Applications 不等於裝好 —— 使用者一定會漏掉這步,所以寫在磁碟上。
-cat > "$STAGING/先讀我.txt" <<'EOF'
+cat > "$STAGING/先讀我 READ ME.txt" <<'EOF'
 Network Switcher
 ================
 
-1. 把「Network Switcher」拖到 Applications。
+【安裝】
+打開「終端機」,貼上這一行按 Enter:
 
-2. 這一步不能省 —— 開一個終端機,到專案目錄裡跑:
+    bash "/Volumes/Network Switcher/quick-install.sh"
 
-       cp config.example.sh config.sh
-       $EDITOR config.sh
-       sudo ./install.sh
+它會一步一步問,並幫你設定好跳板主機。需要:
+  · macOS 14 以上
+  · Homebrew(https://brew.sh)
+  · 一台能 SSH 進去的 Linux 主機
 
-   App 本身不需要特權,但它靠一支常駐的 root 助手來改系統 DNS
-   與開關跳板。那支助手要用 install.sh 註冊成 LaunchDaemon。
+安裝檔會複製到家目錄的「Network Switcher」資料夾,
+設定檔 config.sh 在那裡;移除時在那裡執行 sudo ./uninstall.sh
 
-   沒有 Developer ID 簽章就沒辦法用 SMAppService 自動註冊,
-   所以這一次 sudo 省不掉。裝完之後切換模式完全不需要密碼。
 
-3. 跳板功能還需要:
+[Install]
+Open Terminal, paste this line and press Return:
 
-       brew install sshuttle
+    bash "/Volumes/Network Switcher/quick-install.sh"
 
-移除:sudo ./uninstall.sh
-說明:https://github.com/HACO8888/Network-Switcher
+It walks you through everything, including setting up the relay host.
+You need macOS 14+, Homebrew, and a Linux server you can SSH into.
+
+Files are copied to "Network Switcher" in your home folder. Your config.sh
+lives there, and so does the uninstaller: sudo ./uninstall.sh
+
+https://github.com/HACO8888/Network-Switcher
 EOF
 
 echo "→ 產生 dmg"
@@ -86,7 +95,7 @@ else
 	else
 		echo "  公證:跳過(還沒存憑證)"
 		echo "    xcrun notarytool store-credentials notary \\"
-		echo "      --apple-id <你的 Apple ID> --team-id BMRNGRW6CG --password <app 專用密碼>"
+		echo "      --apple-id <你的 Apple ID> --team-id <你的 Team ID> --password <app 專用密碼>"
 	fi
 fi
 

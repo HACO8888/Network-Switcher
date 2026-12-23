@@ -5,6 +5,24 @@ cd "$(dirname "$0")"
 
 APP_NAME="Network Switcher"
 BUNDLE="build/$APP_NAME.app"
+VERSION="1.1.0"
+
+# 一定要指定最低系統版本。不指定的話 swiftc 用**編譯這台的版本**當下限 ——
+# 在 macOS 27 上編出來的程式,別人的 14、15、26 全都打不開,而 Info.plist 還寫著支援 14。
+MIN_MACOS=14.0
+# 平常只編本機的架構(快);打包給別人用時 package.sh 會要求兩種都編。
+ARCHS="${ARCHS:-$(uname -m)}"
+
+compile() { # $1=輸出  其餘=swiftc 的參數
+	local out="$1" slices=()
+	shift
+	for arch in $ARCHS; do
+		swiftc -O -target "$arch-apple-macos$MIN_MACOS" "$@" -o "$out.$arch"
+		slices+=("$out.$arch")
+	done
+	lipo -create "${slices[@]}" -output "$out"
+	rm -f "${slices[@]}"
+}
 
 rm -rf build
 mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources"
@@ -15,13 +33,13 @@ build/icongen build
 iconutil -c icns build/AppIcon.iconset -o "$BUNDLE/Contents/Resources/AppIcon.icns"
 
 echo "→ 編譯特權助手"
-swiftc -O Sources/Helper/*.swift -o build/networkswitcher-helper
+compile build/networkswitcher-helper Sources/Helper/*.swift
 
 echo "→ 編譯轉發器"
-swiftc -O Sources/Forwarder/main.swift -o build/networkswitcher-forwarder
+compile build/networkswitcher-forwarder Sources/Forwarder/main.swift
 
 echo "→ 編譯選單列 App"
-swiftc -O -parse-as-library Sources/App/NetworkSwitcherApp.swift -o "$BUNDLE/Contents/MacOS/$APP_NAME"
+compile "$BUNDLE/Contents/MacOS/$APP_NAME" -parse-as-library Sources/App/*.swift
 
 cat > "$BUNDLE/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -39,9 +57,9 @@ cat > "$BUNDLE/Contents/Info.plist" <<EOF
 	     重新開機、系統上重複的 bundle。換一個沒有歷史包袱的 id 就正常。 -->
 	<key>CFBundleIdentifier</key><string>tw.haco.netswitcher</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
-	<key>CFBundleShortVersionString</key><string>1.0</string>
-	<key>CFBundleVersion</key><string>1</string>
-	<key>LSMinimumSystemVersion</key><string>14.0</string>
+	<key>CFBundleShortVersionString</key><string>$VERSION</string>
+	<key>CFBundleVersion</key><string>$VERSION</string>
+	<key>LSMinimumSystemVersion</key><string>$MIN_MACOS</string>
 	<key>LSUIElement</key><true/>
 	<key>CFBundleIconFile</key><string>AppIcon</string>
 </dict>
