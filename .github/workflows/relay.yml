@@ -105,3 +105,17 @@ jobs:
         run: |
           for i in $(seq 30); do gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 && break; sleep 20; done
           gh release upload "$GITHUB_REF_NAME" relay-rootfs-* --clobber
+
+  # 使用者實際走的那條路:照文件的指令,從剛發佈的檔案下載安裝。
+  windows-published:
+    needs: release
+    runs-on: windows-2025
+    steps:
+      - shell: powershell
+        run: |
+          & cmd /c 'ssh-keygen -q -t ed25519 -N "" -f key'
+          irm https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/server/relay-windows.ps1 -OutFile relay.ps1
+          & powershell -ExecutionPolicy Bypass -File .\relay.ps1 -PublicKey (Get-Content key.pub -Raw)
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $o = & ssh -i key -p 2222 -o BatchMode=yes -o StrictHostKeyChecking=accept-new relay@127.0.0.1 'id -un'
+          if ("$o" -match 'relay') { 'PASS published install' ; exit 0 } else { exit 1 }

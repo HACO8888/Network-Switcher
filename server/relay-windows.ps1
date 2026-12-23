@@ -92,7 +92,9 @@ try {
     Info "下載 / Downloading $url"
     $ProgressPreference = 'SilentlyContinue'   # 不關的話 PowerShell 5 的下載會慢上十倍
     Invoke-WebRequest -UseBasicParsing $url -OutFile $RootFs
-    $want = ((Invoke-WebRequest -UseBasicParsing "$url.sha256").Content | Out-String) -replace '(?s)^.*?([0-9a-f]{64}).*$', '$1'
+    # 要存成檔案再讀:PowerShell 5 對這種下載回傳的 .Content 是位元組陣列,不是文字。
+    Invoke-WebRequest -UseBasicParsing "$url.sha256" -OutFile "$RootFs.sha256"
+    $want = ((Get-Content "$RootFs.sha256" -Raw) -split '\s+')[0]
     if ((Get-FileHash $RootFs -Algorithm SHA256).Hash -ne $want) { throw '下載的檔案不完整 / Checksum mismatch' }
   }
   Invoke-Wsl --import $Name (Join-Path $Dir 'disk') $RootFs
