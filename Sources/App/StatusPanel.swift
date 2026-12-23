@@ -48,6 +48,10 @@ struct StatusPanel: View {
                 tiles
                 Divider()
                 controls
+                if !switcher.campus.hidden {
+                    Divider()
+                    CampusVPNRow(store: switcher.campus) { open("campus-vpn") }
+                }
                 if !switcher.wireguard.tunnels.isEmpty {
                     Divider()
                     WireGuardRows(store: switcher.wireguard)

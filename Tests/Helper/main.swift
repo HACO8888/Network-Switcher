@@ -602,8 +602,35 @@ do {
           Upstream.pinned("a\n# >>> network-switcher >>>\n9.9.9.9 mine\n", host: "", ip: "").contains("9.9.9.9 mine"))
 }
 
+print("CampusVPN")
+do {
+    let wrong = "POST https://x/ssl-vpn/login.esp\nAuthentication failure: Invalid username or password\nEnter login credentials\nUser input required in non-interactive mode\nFailed to complete authentication"
+    check("wrong password beats the follow-up prompt", CampusVPN.classify(wrong) == .rejected)
+    check("locked beats everything", CampusVPN.classify("Authentication failure: Account locked out\nUser input required in non-interactive mode") == .locked)
+    check("prompt alone", CampusVPN.classify("Username: ***\nUser input required in non-interactive mode\nFailed to complete authentication") == .input)
+    check("unresolvable host is a network error", CampusVPN.classify("getaddrinfo failed for host 'x'\nFailed to open HTTPS connection to x\nFailed to complete authentication") == .network)
+    check("unknown output is not retried", CampusVPN.classify("something new") == .other && !CampusVPN.Failure.other.retryable)
+    check("only network errors retry", [CampusVPN.Failure.rejected, .locked, .input, .other].allSatisfy { !$0.retryable } && CampusVPN.Failure.network.retryable)
+
+    check("student id accepted", CampusVPN.credentials(user: " 114AB0000 ", password: "p w#1")?.user == "114AB0000")
+    check("newline in user rejected", CampusVPN.credentials(user: "114AB0000\nscript=/tmp/x", password: "x") == nil)
+    check("option as user rejected", CampusVPN.credentials(user: "--script=x", password: "x") == nil)
+    check("newline in password rejected", CampusVPN.credentials(user: "114AB0000", password: "a\nb") == nil)
+    check("log never shows the full id", CampusVPN.credentials(user: "114AB0000", password: "x")?.masked == "114***00")
+    check("password never in the config file", !CampusVPN.configText(user: "114AB0000").contains("password"))
+    check("address parsed", CampusVPN.parseAddress("Connected\nConfigured as 172.24.1.2, with SSL disconnected and ESP established") == "172.24.1.2")
+
+    func sh(_ script: String, _ args: [String]) -> (status: Int32, out: String) {
+        run("/bin/sh", ["-c", script, "sh"] + args, timeout: 20)
+    }
+    check("route script parses", sh("printf '%s' \"$1\" | /bin/sh -n", [CampusVPN.routeScript]).status == 0)
+    let report = sh("printf '%s' \"$1\" > /tmp/ns-report.$$; /bin/sh /tmp/ns-report.$$ --cookie 'user=114AB0000&domain=a%26b&computer=<mac>' --client-ip 172.24.1.2 --md5 abc --client-os Mac | xmllint --noout - && echo VALID; rm -f /tmp/ns-report.$$", [CampusVPN.reportScript])
+    check("device report is valid XML", report.out.contains("VALID"))
+}
+
 print("Shell")
 do {
+    check("stdin is delivered", run("/bin/cat", [], timeout: 5, input: "hello").out == "hello")
     // 主行程結束、背景子行程還握著管線:不能跟著等 5 秒。
     let t0 = Date()
     let r = run("/bin/sh", ["-c", "echo hi; sleep 5 &"], timeout: 10)

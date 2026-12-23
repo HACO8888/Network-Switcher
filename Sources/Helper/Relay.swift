@@ -470,7 +470,7 @@ enum Relay {
         args += ["-x", relayHostIP]
         // smart 模式的路由是明訂的,使用者要導什麼是他的事,不代為排除。
         if target == .all {
-            for net in bypassSubnets { args += ["-x", net] }
+            for net in bypassSubnets + CampusVPN.reservedNetworks() { args += ["-x", net] }
         }
         args += ["--daemon", "--pidfile", pidPath]
 

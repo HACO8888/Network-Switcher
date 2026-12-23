@@ -24,6 +24,7 @@ resolve, and Tailscale can't sign in. Network Switcher uses an SSH server you ow
 - **Tailscale just works.** The control plane and every relay node are handled for you.
 - **Works alongside Cloudflare WARP.** Switch it from the panel; the exclusion list is kept up to date.
 - **Several WireGuard tunnels at once.** Import your config files. System-wide DNS is left alone.
+- **NTUT VPN.** Save your student account and use campus-only systems off campus with one switch. Other traffic is unaffected.
 - **A readable log.** See what just happened and copy diagnostics in one click.
 
 ## Requirements
@@ -88,6 +89,9 @@ Click the road sign icon in the menu bar.
 | 結束 | Quit |
 
 Leave the relay on 自動 (automatic) for everyday use.
+
+**北科 VPN** (Taipei Tech students) needs `brew install openconnect`. Your account is stored in your keychain, and a
+password the school rejects is never sent twice, so your account won't get locked. You can hide the row in its settings.
 
 > The relay has no effect while WARP is on, because traffic goes through WARP. Turn WARP off to use the relay.
 

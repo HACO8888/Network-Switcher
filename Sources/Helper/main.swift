@@ -16,7 +16,7 @@ let socketPath = "/var/run/tw.haco.networkswitcher.sock"
 /// 是自檢的事)、DNS 直接讀 SystemConfiguration、其餘全部走 Cached。
 func status() -> [String: Any] {
     var out: [String: Any] = ["ok": true, "activity": Activity.current, "warp": WARP.displayState(),
-                              "dnsHealthy": DNSHealth.healthy, "online": true]
+                              "dnsHealthy": DNSHealth.healthy, "online": true, "vpn": CampusVPN.status()]
     out.merge(Relay.status()) { existing, _ in existing }
 
     // 沒有網路是正常狀態,不是助手壞掉。原本兩者都回 ok:false,選單於是在你拔掉
@@ -121,6 +121,10 @@ func execute(_ command: String, _ argument: String?) -> [String: Any] {
         return Bypass.clearLearned()
     case ("warp", let state?) where state == "on" || state == "off":
         return WARP.setConnected(state == "on")
+    case ("vpn-up", let payload?):
+        return CampusVPN.connect(payload)
+    case ("vpn-down", nil):
+        return CampusVPN.disconnect()
     case ("wg-import", let payload?):
         return WireGuard.importConfig(payload)
     case ("wg-up", let slug?) where WireGuard.valid(slug):
@@ -230,4 +234,5 @@ Engine.startRoutine()
 Engine.relay.submit { Relay.restoreSavedMode() }
 // 跟跳板分開一條佇列:跳板的啟動可能要十幾秒,WireGuard 不該排在它後面等。
 Engine.wireguard.submit { WireGuard.restore() }
+CampusVPN.restore()
 serve()

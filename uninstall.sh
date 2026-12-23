@@ -49,6 +49,11 @@ for f in /var/run/networkswitcher-wg/*.name; do
 	# 刪掉 UAPI socket,wireguard-go 會自己收掉介面結束。
 	rm -f "/var/run/wireguard/$(cat "$f").sock" && echo "  ✓ $(basename "$f" .name)"
 done
+VPNPID=/var/run/networkswitcher-vpn/openconnect.pid
+if [ -f "$VPNPID" ] && ps -p "$(cat "$VPNPID")" -o command= 2>/dev/null | grep -q openconnect; then
+	kill "$(cat "$VPNPID")" && sleep 3 && echo "  ✓ 校園 VPN"
+fi
+rm -rf /var/run/networkswitcher-vpn
 grep -ls '^# networkswitcher wg ' /etc/resolver/* 2>/dev/null | while read -r f; do rm -f "$f"; done
 rm -rf /var/run/networkswitcher-wg
 

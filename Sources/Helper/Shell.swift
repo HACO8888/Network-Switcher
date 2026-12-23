@@ -9,9 +9,10 @@ import Foundation
 /// 連「切回原始狀態」都下不了。這正是最需要它還活著的時候。
 /// - Parameter env: 併進 helper 自己的環境變數(不是取代)。wireguard-go 靠
 ///   `WG_TUN_NAME_FILE` 告訴我們它實際拿到哪個 utun —— macOS 上沒辦法指定名稱。
+/// - Parameter input: 從 stdin 餵進去的內容。密碼一律走這裡,指令列是任何人都看得到的。
 @discardableResult
 func run(_ path: String, _ args: [String], timeout: TimeInterval = 30,
-         env: [String: String] = [:]) -> (status: Int32, out: String) {
+         env: [String: String] = [:], input: String? = nil) -> (status: Int32, out: String) {
     let task = Process()
     task.executableURL = URL(fileURLWithPath: path)
     task.arguments = args
@@ -35,7 +36,17 @@ func run(_ path: String, _ args: [String], timeout: TimeInterval = 30,
         try? pipe.fileHandleForWriting.close()
     }
 
+    let stdin = input.map { _ in Pipe() }
+    if let stdin { task.standardInput = stdin }
+
     do { try task.run() } catch { return (-1, "\(error)") }
+
+    // 內容都很短(一行密碼、一行 scutil 指令),塞得進管線的緩衝,不會卡在寫入。
+    if let input, let stdin {
+        try? stdin.fileHandleForWriting.write(contentsOf: Data(input.utf8))
+        try? stdin.fileHandleForWriting.close()
+        try? stdin.fileHandleForReading.close()
+    }
 
     // 先 TERM 給它機會收尾,兩秒後 KILL。只送 TERM 是不夠的 ——
     // 真正卡死的行程往往連訊號處理都跑不到,那樣就退回原本無限等的狀態。

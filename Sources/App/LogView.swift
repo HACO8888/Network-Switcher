@@ -17,6 +17,7 @@ struct LogLine: Identifiable, Hashable {
     var symbol: String {
         if isProblem { return "exclamationmark.triangle.fill" }
         if text.contains("helper 啟動") { return "power" }
+        if text.contains("校園 VPN") { return "graduationcap" }
         if text.contains("WireGuard") { return "lock.shield" }
         if text.contains("WARP") { return "cloud" }
         if text.contains("被動偵測") || text.contains("自動繞道") { return "wand.and.stars" }

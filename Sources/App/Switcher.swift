@@ -20,6 +20,7 @@ final class Switcher {
     /// 分開一個往返:WireGuard 清單要逐條問 ifconfig 與 wg,併進 status 會拖慢整個面板。
     /// 面板與管理視窗共用這一個 —— 原本各有一份,在視窗裡開了隧道,面板上還是關的。
     let wireguard = WireGuardStore()
+    let campus = CampusVPNStore()
 
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var polling = false
@@ -67,6 +68,7 @@ final class Switcher {
             switch answer {
             case .success(let r):
                 state = HelperState(r.json)
+                campus.update(r.json["vpn"] as? [String: Any], online: state.online)
                 connectionProblem = nil
                 failures = 0
             case .failure(let e):

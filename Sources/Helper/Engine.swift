@@ -179,6 +179,7 @@ enum Engine {
         // WARP 連上/斷開本身就是網路變更 —— 快取裡的狀態此刻必定過時。
         WARP.invalidateState()
         RelayAuto.invalidateDisplay()
+        CampusVPN.networkChanged()
         run(reason: "網路變更", routine: false)
     }
 

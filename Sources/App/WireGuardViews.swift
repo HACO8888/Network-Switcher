@@ -205,6 +205,7 @@ struct WireGuardManagerView: View {
     @Bindable var store: WireGuardStore
     @State private var pendingDelete: WGTunnel?
     @State private var dropping = false
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -212,6 +213,8 @@ struct WireGuardManagerView: View {
                 Label("WireGuard 隧道", systemImage: "lock.shield").font(.headline)
                 Spacer()
                 if store.importing { ProgressView().controlSize(.small) }
+                // 在面板上隱藏之後,從這裡還找得回來。
+                Button { openWindow(id: "campus-vpn") } label: { Label("北科 VPN…", systemImage: "graduationcap") }
                 Button(action: pickFiles) { Label("匯入設定檔…", systemImage: "square.and.arrow.down") }
                     .disabled(store.importing)
             }

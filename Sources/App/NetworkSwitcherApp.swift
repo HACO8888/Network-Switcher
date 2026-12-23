@@ -32,6 +32,8 @@ struct NetworkSwitcherApp: App {
             .windowResizability(.contentMinSize)
         Window("WireGuard", id: "wg-manager") { WireGuardManagerView(store: switcher.wireguard) }
             .windowResizability(.contentMinSize)
+        Window("北科 VPN", id: "campus-vpn") { CampusVPNSettings(store: switcher.campus) }
+            .windowResizability(.contentSize)
         Window("紀錄", id: "log") { LogView() }
             .windowResizability(.contentMinSize)
     }
